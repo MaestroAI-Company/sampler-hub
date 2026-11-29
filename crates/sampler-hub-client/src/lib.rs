@@ -224,6 +224,7 @@ pub struct LlamaStatus {
     pub build: Option<String>,
     pub latest: Option<String>,
     pub channel: Option<String>,
+    pub bundled: bool,
     pub message: Option<String>,
     pub installed: Vec<InstalledModel>,
     pub downloads: Vec<ModelDownload>,
@@ -1625,6 +1626,7 @@ impl HubClient {
                 build: status.build,
                 latest: status.latest,
                 channel: status.channel,
+                bundled: status.bundled,
                 message: status.message,
                 installed: status
                     .installed

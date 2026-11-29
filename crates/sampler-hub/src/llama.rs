@@ -444,6 +444,7 @@ impl Llama {
             build: inner.build.clone(),
             latest: inner.latest.clone(),
             channel: Some(if nightly { "nightly" } else { "stable" }.into()),
+            bundled: false,
             message: inner.message.clone(),
             installed,
             downloads,

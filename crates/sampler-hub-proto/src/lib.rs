@@ -788,6 +788,9 @@ pub struct LlamaStatus {
     //stable or nightly
     #[serde(default)]
     pub channel: Option<String>,
+    //shipped by the app, never updated
+    #[serde(default)]
+    pub bundled: bool,
     pub message: Option<String>,
     pub installed: Vec<InstalledModel>,
     pub downloads: Vec<ModelDownload>,
