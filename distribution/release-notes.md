@@ -1,7 +1,5 @@
-## llama.cpp shipped inside apps
+## Performance on sandboxed apps
 
-An app that embeds the hub can now bring its own llama-server instead of letting the hub download one. The hub then runs it as is, never downloads or updates llama.cpp, and tells clients so: updating llama.cpp or switching to nightly is refused, and the app updates llama.cpp with its own releases.
+The processor and memory graph stayed at zero when the hub runs inside a sandboxed app, like the Mac App Store build. The hub now measures its own process directly when the system hides the process list.
 
-Hubs that download llama.cpp themselves, the Linux, Windows and macOS installs, are unchanged.
-
-Update Opera to see the llama.cpp state in the model settings and the notice on the App Store build.
+Update Opera to get the fix on the App Store build.
