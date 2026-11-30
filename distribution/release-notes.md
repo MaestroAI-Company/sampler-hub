@@ -1,5 +1,7 @@
-## Hubs found on more Wi-Fi networks
+## llama.cpp shipped inside apps
 
-Some Wi-Fi routers don't pass the hub's network announcements to every device, so Opera on a computer could miss a hub that a phone on the same network found. Opera now also asks the hub to answer it directly, which reaches devices on those networks.
+An app that embeds the hub can now bring its own llama-server instead of letting the hub download one. The hub then runs it as is, never downloads or updates llama.cpp, and tells clients so: updating llama.cpp or switching to nightly is refused, and the app updates llama.cpp with its own releases.
 
-Nothing changes on the hub itself. Update Opera to get this fix.
+Hubs that download llama.cpp themselves, the Linux, Windows and macOS installs, are unchanged.
+
+Update Opera to see the llama.cpp state in the model settings and the notice on the App Store build.
