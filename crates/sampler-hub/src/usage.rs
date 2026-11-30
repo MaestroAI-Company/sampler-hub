@@ -35,11 +35,21 @@ impl Usage {
     //cpu is averaged since the previous call
     pub fn measure(&self, roots: &[u32]) -> Vec<Load> {
         let mut system = self.system.lock().unwrap();
+        let kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
         system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+            kind,
         );
+        //a sandbox can hide the process list
+        let missing: Vec<Pid> = roots
+            .iter()
+            .map(|root| Pid::from_u32(*root))
+            .filter(|pid| system.process(*pid).is_none())
+            .collect();
+        if !missing.is_empty() {
+            system.refresh_processes_specifics(ProcessesToUpdate::Some(&missing), false, kind);
+        }
         let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
         for (pid, process) in system.processes() {
             //linux lists threads as child processes
