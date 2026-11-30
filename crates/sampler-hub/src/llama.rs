@@ -208,6 +208,13 @@ struct Build {
     tag: String,
 }
 
+//a llama-server shipped by the embedding app
+#[derive(Debug, Clone)]
+pub struct Bundled {
+    pub exe: PathBuf,
+    pub build: String,
+}
+
 pub struct Llama {
     dir: PathBuf,
     http: reqwest::Client,
@@ -222,6 +229,7 @@ pub struct Llama {
     forced: AtomicBool,
     //zero means none
     attached: AtomicU16,
+    bundled: std::sync::OnceLock<Bundled>,
     usage: crate::usage::Usage,
     options: Mutex<ModelOptions>,
     //one catalog refresh at a time
@@ -299,6 +307,7 @@ impl Llama {
             nightly: AtomicBool::new(false),
             forced: AtomicBool::new(false),
             attached: AtomicU16::new(0),
+            bundled: std::sync::OnceLock::new(),
             usage: Default::default(),
             options: Mutex::new(HubSettings::default().model_options()),
         })
@@ -359,6 +368,16 @@ impl Llama {
             (State::Running, Some(port)) => Some(format!("http://127.0.0.1:{port}/v1")),
             _ => None,
         }
+    }
+
+    //never downloaded nor updated
+    pub fn use_bundled(&self, bundled: Bundled) {
+        self.inner.lock().unwrap().build = Some(bundled.build.clone());
+        let _ = self.bundled.set(bundled);
+    }
+
+    pub fn is_bundled(&self) -> bool {
+        self.bundled.get().is_some()
     }
 
     //serve from a llama-server started elsewhere
@@ -424,6 +443,7 @@ impl Llama {
     pub fn status(&self) -> LlamaStatus {
         let installed = self.installed();
         let nightly = self.nightly.load(Ordering::SeqCst);
+        let bundled = self.is_bundled();
         let inner = self.inner.lock().unwrap();
         let mut downloads: Vec<ModelDownload> = inner
             .downloads
@@ -443,8 +463,8 @@ impl Llama {
             backend: inner.backend.clone(),
             build: inner.build.clone(),
             latest: inner.latest.clone(),
-            channel: Some(if nightly { "nightly" } else { "stable" }.into()),
-            bundled: false,
+            channel: (!bundled).then(|| if nightly { "nightly" } else { "stable" }.into()),
+            bundled,
             message: inner.message.clone(),
             installed,
             downloads,
@@ -470,6 +490,9 @@ impl Llama {
 
     //manual update skips cache
     pub fn update_now(self: &Arc<Self>) {
+        if self.is_bundled() {
+            return;
+        }
         self.forced.store(true, Ordering::SeqCst);
         self.inner.lock().unwrap().resolved = None;
         self.refresh();
@@ -518,6 +541,9 @@ impl Llama {
 
     async fn install_and_start(&self) -> Result<()> {
         self.set_state(State::Installing, None);
+        if let Some(bundled) = self.bundled.get() {
+            return self.start_bundled(bundled).await;
+        }
         //skip lookup when updates are off
         let forced = self.forced.swap(false, Ordering::SeqCst);
         let lookup = if !forced
@@ -542,6 +568,22 @@ impl Llama {
             }
             Err(e) => self.start_older(e, None).await,
         }
+    }
+
+    //the app updates it with no lookup
+    async fn start_bundled(&self, bundled: &Bundled) -> Result<()> {
+        let port = self
+            .start(&bundled.exe)
+            .await
+            .with_context(|| format!("bundled llama-server at {}", bundled.exe.display()))?;
+        let mut inner = self.inner.lock().unwrap();
+        inner.backend = Some(flavors().first().map_or("cpu", |f| f.backend).into());
+        inner.port = Some(port);
+        inner.build = Some(bundled.build.clone());
+        inner.state = State::Running;
+        inner.message = None;
+        info!("llama.cpp {} runs bundled at port {port}", bundled.build);
+        Ok(())
     }
 
     //fall back to builds on disk
@@ -1308,6 +1350,10 @@ impl Models {
             }
             ModelsRequest::Status => status(&self.llama),
             ModelsRequest::UpdateLlama => {
+                ensure!(
+                    !self.llama.is_bundled(),
+                    "llama.cpp comes with the app and updates with it"
+                );
                 self.llama.update_now();
                 status(&self.llama)
             }
@@ -1455,6 +1501,27 @@ reasoning = off
         assert_eq!(llama.multimodal_names(), ["LFM3-Omni-2B-Q4_K_M"]);
         llama.delete("LFM3-Omni-2B-Q4_K_M.gguf").unwrap();
         assert!(!folder.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bundled_server_is_never_downloaded() {
+        let dir = std::env::temp_dir().join(format!("sampler-hub-bundled-{}", std::process::id()));
+        let llama = Llama::new(&dir, crate::secrets::http_client().unwrap());
+        llama.use_bundled(Bundled {
+            exe: dir.join("missing-llama-server"),
+            build: "b12000".into(),
+        });
+        let error = llama.install_and_start().await.unwrap_err();
+        //a lookup or download would fail differently
+        assert!(format!("{error:#}").contains("bundled llama-server"));
+        let status = llama.status();
+        assert!(status.bundled);
+        assert!(status.channel.is_none() && status.latest.is_none());
+        assert_eq!(status.build.as_deref(), Some("b12000"));
+        let models = Models { llama };
+        let refused = models.handle(ModelsRequest::UpdateLlama).await;
+        assert!(refused.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

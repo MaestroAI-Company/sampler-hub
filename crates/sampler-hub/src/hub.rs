@@ -19,7 +19,7 @@ use tracing_subscriber::EnvFilter;
 use crate::config::{self, Config};
 use crate::db::Db;
 use crate::lan;
-use crate::llama::{Llama, Models};
+use crate::llama::{Bundled, Llama, Models};
 use crate::mcp::{Mcp, McpAdmin};
 use crate::name::HubName;
 use crate::profiles::{Links, Login, Profiles};
@@ -57,6 +57,17 @@ pub async fn run_with_targets(
     run_with_llama_port(data_dir, shutdown, targets, None).await
 }
 
+//apps that ship their own llama-server
+pub async fn run_with_llama(
+    data_dir: &Path,
+    shutdown: impl Future<Output = ()>,
+    bundled: Option<Bundled>,
+) -> Result<()> {
+    let running = start(data_dir, default_targets(), None, bundled).await?;
+    shutdown.await;
+    running.stop().await
+}
+
 //tests attach a fake llama-server
 #[doc(hidden)]
 pub async fn run_with_llama_port(
@@ -65,7 +76,7 @@ pub async fn run_with_llama_port(
     targets: Vec<Target>,
     llama_port: Option<u16>,
 ) -> Result<()> {
-    let running = start(data_dir, targets, llama_port).await?;
+    let running = start(data_dir, targets, llama_port, None).await?;
     shutdown.await;
     running.stop().await
 }
@@ -93,7 +104,12 @@ impl Running {
     }
 }
 
-async fn start(data_dir: &Path, targets: Vec<Target>, llama_port: Option<u16>) -> Result<Running> {
+async fn start(
+    data_dir: &Path,
+    targets: Vec<Target>,
+    llama_port: Option<u16>,
+    bundled: Option<Bundled>,
+) -> Result<Running> {
     //held until the hub stops
     let lock = lock(data_dir)?;
     let config = Config::load(data_dir)?;
@@ -138,6 +154,9 @@ async fn start(data_dir: &Path, targets: Vec<Target>, llama_port: Option<u16>) -
     let llama = Llama::new(data_dir, http.clone());
     if let Some(port) = llama_port {
         llama.attach(port);
+    }
+    if let Some(bundled) = bundled {
+        llama.use_bundled(bundled);
     }
     let mcp = Mcp::new(data_dir, http.clone(), db.clone(), store.clone());
     //an admin may have turned either off

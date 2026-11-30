@@ -135,7 +135,7 @@ impl Providers {
         if settings.models && !self.llama.installed().is_empty() {
             found.push(ProviderInfo {
                 id: crate::llama::PROVIDER_ID.into(),
-                name: if settings.models_nightly {
+                name: if settings.models_nightly && !self.llama.is_bundled() {
                     "llama.cpp nightly"
                 } else {
                     "llama.cpp"
