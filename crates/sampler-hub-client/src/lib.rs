@@ -412,7 +412,7 @@ pub struct HubClient {
     //kept open so paths can turn direct
     connections: Mutex<HashMap<(String, &'static [u8]), Connection>>,
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    proxy: Mutex<Option<ProxyInfo>>,
+    proxy: Mutex<Option<(ProxyInfo, proxy::Target)>>,
     //addresses found on the local network
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     lan: std::sync::Mutex<HashMap<String, Vec<std::net::SocketAddr>>>,
@@ -1326,11 +1326,14 @@ impl HubClient {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     pub async fn start_proxy(self: Arc<Self>, hub: PairedHub) -> Result<ProxyInfo, HubError> {
         let mut proxy = self.proxy.lock().await;
-        if let Some(info) = proxy.as_ref() {
+        if let Some((info, target)) = proxy.as_ref() {
+            //follows the hub paired last
+            *target.write().unwrap() = hub;
             return Ok(info.clone());
         }
-        let info = proxy::start(self.clone(), hub).await?;
-        *proxy = Some(info.clone());
+        let target = Arc::new(std::sync::RwLock::new(hub));
+        let info = proxy::start(self.clone(), target.clone()).await?;
+        *proxy = Some((info.clone(), target));
         Ok(info)
     }
 }

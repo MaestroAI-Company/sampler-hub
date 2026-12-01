@@ -23,8 +23,10 @@ use tokio_util::io::ReaderStream;
 use crate::{Forwarded, HubClient, HubError, PairedHub, ProxyInfo};
 
 type ProxyBody = BoxBody<Bytes, std::io::Error>;
+//swapped when another hub is paired
+pub(crate) type Target = Arc<std::sync::RwLock<PairedHub>>;
 
-pub(crate) async fn start(client: Arc<HubClient>, hub: PairedHub) -> Result<ProxyInfo, HubError> {
+pub(crate) async fn start(client: Arc<HubClient>, hub: Target) -> Result<ProxyInfo, HubError> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| HubError::Internal(format!("cannot open the local proxy: {e}")))?;
@@ -48,8 +50,9 @@ pub(crate) async fn start(client: Arc<HubClient>, hub: PairedHub) -> Result<Prox
                 let service = service_fn(move |req| {
                     let shared = shared.clone();
                     async move {
-                        let (client, hub, token) = &*shared;
-                        Ok::<_, Infallible>(match forward(client, hub, token, req).await {
+                        let (client, target, token) = &*shared;
+                        let hub = target.read().unwrap().clone();
+                        Ok::<_, Infallible>(match forward(client, &hub, token, req).await {
                             Ok(response) => response,
                             Err(e) => plain(StatusCode::BAD_GATEWAY, e.to_string()),
                         })
