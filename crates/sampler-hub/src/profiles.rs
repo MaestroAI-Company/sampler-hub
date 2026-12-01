@@ -84,6 +84,8 @@ impl Profiles {
                 auth_hash,
             } => {
                 self.unbound(peer)?;
+                //a member code never opens a new profile
+                self.drop_stray(peer)?;
                 if self.links.joining(&peer.id) {
                     bail!("this device joins a profile through its link");
                 }
@@ -182,10 +184,14 @@ impl Profiles {
                 }
                 ProfileResponse::Done
             }
-            ProfileRequest::LinkJoin { public } => ProfileResponse::Joined {
-                commitment: self.links.join(&peer.id, public)?,
-            },
+            ProfileRequest::LinkJoin { public } => {
+                self.drop_stray(peer)?;
+                ProfileResponse::Joined {
+                    commitment: self.links.join(&peer.id, public)?,
+                }
+            }
             ProfileRequest::LinkFetch => {
+                self.drop_stray(peer)?;
                 let (public, sealed, profile, denied) = self.links.fetch(&peer.id).await?;
                 let profile = match profile {
                     Some(id) => Some(self.profile(&id)?),
@@ -221,6 +227,21 @@ impl Profiles {
     fn unbound(&self, peer: &Peer) -> Result<()> {
         if peer.profile.is_some() {
             bail!("this device already has a profile");
+        }
+        Ok(())
+    }
+
+    //a member code whose link is gone
+    fn drop_stray(&self, peer: &Peer) -> Result<()> {
+        //peer can predate an approval
+        let unlinked = self
+            .store
+            .device(&peer.id)?
+            .is_some_and(|device| device.profile.is_none() && device.paired_by.is_some());
+        if unlinked && !self.links.joining(&peer.id) {
+            self.store.remove_device(&peer.id)?;
+            warn!("{} lost its link code, unpaired", short(&peer.id));
+            bail!("the link code is no longer valid, pair this device again");
         }
         Ok(())
     }
@@ -464,23 +485,23 @@ impl Links {
     }
 
     //called by pairing once the code is used
-    pub fn attach(&self, id: &str, device: &str, name: &str) {
-        if let Some(link) = self.by_id.lock().unwrap().get_mut(id) {
+    pub fn attach(&self, id: &str, device: &str, name: &str) -> Option<String> {
+        let approver = self.by_id.lock().unwrap().get_mut(id).map(|link| {
             link.joiner = Some(Joiner {
                 device: device.to_string(),
                 name: name.to_string(),
                 public: None,
             });
-        }
+            link.approver.clone()
+        });
         self.changed.notify_waiters();
+        approver
     }
 
     fn joining(&self, device: &str) -> bool {
-        self.by_id
-            .lock()
-            .unwrap()
-            .values()
-            .any(|link| link.joiner.as_ref().is_some_and(|j| j.device == device))
+        self.by_id.lock().unwrap().values().any(|link| {
+            live(link).is_ok() && link.joiner.as_ref().is_some_and(|j| j.device == device)
+        })
     }
 
     async fn watch(&self, approver: &str) -> Result<Option<(String, String)>> {

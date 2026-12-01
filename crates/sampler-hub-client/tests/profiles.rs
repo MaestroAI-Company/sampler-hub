@@ -275,6 +275,40 @@ async fn profiles_lock_and_link() {
         Err(HubError::Unauthorized)
     ));
 
+    //a lost link never opens a new profile
+    let invite = phone.link_start(hub_ref.clone()).await.unwrap();
+    let stray = new_client();
+    pair_code(&stray, &invite.code, "stray").await;
+    //a new code drops the old link
+    phone.link_start(hub_ref.clone()).await.unwrap();
+    let created = stray
+        .create_profile(hub_ref.clone(), "Stray".into(), "stray horse".into())
+        .await;
+    assert!(
+        matches!(&created, Err(HubError::Internal(m)) if m.contains("pair this device again")),
+        "{created:?}"
+    );
+    //the stray device is unpaired
+    assert!(matches!(
+        stray.profiles(hub_ref.clone()).await,
+        Err(HubError::Unauthorized)
+    ));
+
+    //an expired link code unpairs on join too
+    let invite = phone.link_start(hub_ref.clone()).await.unwrap();
+    let late = new_client();
+    pair_code(&late, &invite.code, "late").await;
+    phone.link_start(hub_ref.clone()).await.unwrap();
+    let joined = late.link_join(hub_ref.clone()).await;
+    assert!(
+        matches!(&joined, Err(HubError::Internal(m)) if m.contains("pair this device again")),
+        "{joined:?}"
+    );
+    assert!(matches!(
+        late.profiles(hub_ref.clone()).await,
+        Err(HubError::Unauthorized)
+    ));
+
     //a new password keeps the same key
     phone
         .change_password(hub_ref.clone(), "correct horse".into(), "new horse".into())

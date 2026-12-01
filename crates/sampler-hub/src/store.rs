@@ -198,6 +198,17 @@ impl Store {
         Ok(true)
     }
 
+    //the device whose link code paired it
+    pub fn set_paired_by(&self, id: &str, by: &str) -> Result<()> {
+        let _guard = self.lock.lock().unwrap();
+        let mut devices = self.devices()?;
+        if let Some(device) = devices.iter_mut().find(|device| device.id == id) {
+            device.paired_by = Some(by.to_string());
+            write_json(&self.dir.join(DEVICES_FILE), &devices)?;
+        }
+        Ok(())
+    }
+
     pub fn set_butterfly(&self, id: &str, butterfly: &str) -> Result<bool> {
         let _guard = self.lock.lock().unwrap();
         let mut profiles = self.profiles()?;
@@ -241,7 +252,7 @@ impl Store {
     pub fn finish_pairing(
         &self,
         secret: &str,
-        device: Device,
+        mut device: Device,
     ) -> Result<Result<Option<String>, PairRejection>> {
         let _guard = self.lock.lock().unwrap();
         let path = self.dir.join(PAIRING_FILE);
@@ -257,6 +268,10 @@ impl Store {
         }
         //one time secret
         std::fs::remove_file(&path)?;
+        //marked in the same write as the device
+        if pending.link.is_some() {
+            device.paired_by = pending.link.clone();
+        }
         self.put_device(device)?;
         Ok(Ok(pending.link))
     }

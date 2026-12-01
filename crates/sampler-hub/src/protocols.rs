@@ -155,7 +155,10 @@ impl Protocol for Pair {
         let response = match self.store.finish_pairing(&request.secret, device)? {
             Ok(link) => {
                 if let Some(link) = link {
-                    self.links.attach(&link, &peer.id, &name);
+                    //names the approver instead of the link
+                    if let Some(approver) = self.links.attach(&link, &peer.id, &name) {
+                        self.store.set_paired_by(&peer.id, &approver)?;
+                    }
                 }
                 info!("paired {label}");
                 PairResponse::Paired {
