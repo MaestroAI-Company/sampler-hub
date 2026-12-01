@@ -1,5 +1,9 @@
-## Performance on the Mac App Store
+## Chat on the right hub
 
-The processor and memory graph could still stay at zero on the Mac App Store build, where the sandbox hides every other process. The hub now reads its own process directly, so the graph follows its real usage.
+After pairing Opera with a second hub, the chat could keep talking to the first one. It now follows the hub paired last.
 
-Update Opera to get the fix on the App Store build.
+Update Opera to get this fix.
+
+## Member codes
+
+A device paired with a member code whose code then expired or was replaced could create its own profile without any approval. The hub now unpairs it with a message asking to pair again.
