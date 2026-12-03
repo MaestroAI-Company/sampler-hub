@@ -980,6 +980,11 @@ impl HubClient {
         self.models_status_of(&hub, ModelsRequest::UpdateLlama).await
     }
 
+    //the hub looks up the newest build
+    pub async fn models_check(&self, hub: PairedHub) -> Result<LlamaStatus, HubError> {
+        self.models_status_of(&hub, ModelsRequest::CheckLlama).await
+    }
+
     pub async fn models_status(&self, hub: PairedHub) -> Result<LlamaStatus, HubError> {
         self.models_status_of(&hub, ModelsRequest::Status).await
     }

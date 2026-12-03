@@ -724,6 +724,8 @@ pub enum ModelsRequest {
     Status,
     //fetch the newest build now
     UpdateLlama,
+    //look up the newest build, no restart
+    CheckLlama,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

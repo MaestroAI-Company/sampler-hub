@@ -364,6 +364,12 @@ impl WebHubClient {
         Ok(promise(async move { inner.models_update(hub).await }))
     }
 
+    #[wasm_bindgen(js_name = modelsCheck)]
+    pub fn models_check(&self, hub: JsValue) -> Result<Promise, JsValue> {
+        let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
+        Ok(promise(async move { inner.models_check(hub).await }))
+    }
+
     #[wasm_bindgen(js_name = modelsStatus)]
     pub fn models_status(&self, hub: JsValue) -> Result<Promise, JsValue> {
         let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);

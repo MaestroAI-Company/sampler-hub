@@ -501,7 +501,9 @@ impl Llama {
     //newest build ignoring the cache
     pub async fn latest_build(&self) -> Result<String> {
         self.inner.lock().unwrap().resolved = None;
-        self.resolve_tag().await
+        let tag = self.resolve_tag().await?;
+        self.inner.lock().unwrap().latest = Some(tag.clone());
+        Ok(tag)
     }
 
     pub fn installed_tags(&self) -> Vec<String> {
@@ -1357,6 +1359,14 @@ impl Models {
                 self.llama.update_now();
                 status(&self.llama)
             }
+            ModelsRequest::CheckLlama => {
+                ensure!(
+                    !self.llama.is_bundled(),
+                    "llama.cpp comes with the app and updates with it"
+                );
+                self.llama.latest_build().await?;
+                status(&self.llama)
+            }
         })
     }
 }
@@ -1521,6 +1531,8 @@ reasoning = off
         assert_eq!(status.build.as_deref(), Some("b12000"));
         let models = Models { llama };
         let refused = models.handle(ModelsRequest::UpdateLlama).await;
+        assert!(refused.is_err());
+        let refused = models.handle(ModelsRequest::CheckLlama).await;
         assert!(refused.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
