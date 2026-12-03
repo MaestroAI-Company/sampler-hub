@@ -520,7 +520,9 @@ impl Llama {
             let _one = llama.restarting.lock().await;
             llama.stop_server();
             let enabled = llama.enabled.load(Ordering::SeqCst);
-            if !enabled || llama.installed().is_empty() {
+            //explicit install needs no model
+            let wanted = llama.forced.load(Ordering::SeqCst);
+            if !enabled || (llama.installed().is_empty() && !wanted) {
                 llama.set_state(State::Idle, None);
                 return;
             }

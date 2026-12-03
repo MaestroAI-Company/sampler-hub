@@ -9,3 +9,5 @@ Update Opera to read the logs.
 Opera can ask the hub whether a newer llama.cpp build exists without restarting it. The hub looks it up on GitHub on demand, even when automatic update checks are turned off, and only installs when an admin confirms in Opera.
 
 Update Opera to get the "Check for updates" button for llama.cpp.
+
+The hub can also install llama.cpp before any model is downloaded, when an admin asks for it in Opera.
