@@ -160,6 +160,13 @@ async fn profiles_lock_and_link() {
     assert_eq!(phone.profiles(hub_ref.clone()).await.unwrap().len(), 2);
     assert!(phone.status(hub_ref.clone()).await.unwrap().memory.is_some());
 
+    //only admins read the hub lines
+    assert!(phone.hub_logs(hub_ref.clone(), 50).await.is_ok());
+    assert!(matches!(
+        flatmate.hub_logs(hub_ref.clone(), 50).await,
+        Err(HubError::Unauthorized)
+    ));
+
     //nearby hub signs in without code
     let nearby = sampler_hub_client::NearbyHub {
         id: hub_ref.id.clone(),

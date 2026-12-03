@@ -10,11 +10,13 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use sampler_hub_proto::{
-    ADMIN_ALPN, HUB_ALPN, LOGIN_ALPN, MCP_ALPN, MODELS_ALPN, PAIR_ALPN, PING_ALPN, PROFILES_ALPN,
+    ADMIN_ALPN, HUB_ALPN, LOGIN_ALPN, LOGS_ALPN, MCP_ALPN, MODELS_ALPN, PAIR_ALPN, PING_ALPN, PROFILES_ALPN,
     PROVIDERS_ALPN, PairingLink, SECRETS_ALPN, SYNC_ALPN, UNAUTHORIZED, hub_addr,
 };
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, fmt};
 
 use crate::config::{self, Config};
 use crate::db::Db;
@@ -242,6 +244,7 @@ async fn start(
                 &store,
             ),
         )
+        .accept(LOGS_ALPN, OverIroh::new(crate::logs::Logs, &store))
         .accept(
             MCP_ALPN,
             OverIroh::new(McpAdmin { mcp: mcp.clone() }, &store),
@@ -515,7 +518,9 @@ impl<P: Protocol + std::fmt::Debug> ProtocolHandler for OverIroh<P> {
 //windowless runs have no console
 pub fn init_logging(data_dir: &Path, to_file: bool) -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,iroh=warn".into());
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    let registry = tracing_subscriber::registry()
+        .with(filter)
+        .with(crate::logs::layer());
     if to_file {
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join(LOG_FILE);
@@ -526,14 +531,31 @@ pub fn init_logging(data_dir: &Path, to_file: bool) -> Result<()> {
             .create(true)
             .append(true)
             .open(&path)?;
-        builder
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
+        registry
+            .with(
+                fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(file)),
+            )
             .init();
     } else {
-        builder.with_writer(std::io::stderr).init();
+        registry
+            .with(fmt::layer().with_writer(std::io::stderr))
+            .init();
     }
     Ok(())
+}
+
+//hosting apps keep lines readable
+pub fn init_embedded_logging() {
+    let filter = EnvFilter::new("info,iroh=warn,sampler_hub_client=warn");
+    //debug builds print to console
+    let console = cfg!(debug_assertions).then(|| fmt::layer().with_writer(std::io::stderr));
+    let subscriber = tracing_subscriber::registry()
+        .with(filter)
+        .with(crate::logs::layer())
+        .with(console);
+    let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
 #[cfg(test)]

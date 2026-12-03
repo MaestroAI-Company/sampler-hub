@@ -5,6 +5,7 @@ pub mod hub;
 pub mod invite;
 pub mod lan;
 pub mod llama;
+pub mod logs;
 pub mod mcp;
 pub mod name;
 pub mod profiles;

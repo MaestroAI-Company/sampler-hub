@@ -19,7 +19,7 @@ use sampler_hub_proto::HubSettings as ProtoSettings;
 use sampler_hub_proto::invite::{self, INVITE_ALPN, InviteRequest, InviteResponse};
 use sampler_hub_proto::{
     ADMIN_ALPN, AdminRequest, AdminResponse, ForwardHead, HUB_ALPN, HubRequest, HubResponse,
-    MODELS_ALPN, ModelsRequest, ModelsResponse, PAIR_ALPN, PROFILES_ALPN, PROVIDERS_ALPN,
+    LOGS_ALPN, LogsRequest, LogsResponse, MODELS_ALPN, ModelsRequest, ModelsResponse, PAIR_ALPN, PROFILES_ALPN, PROVIDERS_ALPN,
     PairRejection, PairRequest, PairResponse, PairingLink, ProfileInfo, ProfileRequest,
     ProfileResponse, ProfileRole, ProvidersRequest, ProvidersResponse, Record, SECRET_COLLECTIONS,
     SECRETS_ALPN, SYNC_ALPN, SecretsRequest, SecretsResponse, SyncRequest, SyncResponse,
@@ -998,6 +998,16 @@ impl HubClient {
             AdminResponse::Updating { version } => Ok(version),
             AdminResponse::Error { message } => Err(HubError::Internal(message)),
             other => Err(HubError::Internal(format!("unexpected answer {other:?}"))),
+        }
+    }
+
+    //admins only, newest last
+    pub async fn hub_logs(&self, hub: PairedHub, limit: u32) -> Result<Vec<String>, HubError> {
+        let mut stream = self.stream(&hub, LOGS_ALPN).await?;
+        let response = stream.request(&LogsRequest::Recent { limit }).await?;
+        stream.finish();
+        match response {
+            LogsResponse::Lines { lines } => Ok(lines),
         }
     }
 

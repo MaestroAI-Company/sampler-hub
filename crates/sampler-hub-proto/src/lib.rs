@@ -21,6 +21,8 @@ pub const PROVIDERS_ALPN: &[u8] = b"sampler/providers/1";
 pub const SYNC_ALPN: &[u8] = b"sampler/sync/2";
 pub const MODELS_ALPN: &[u8] = b"sampler/models/1";
 pub const MCP_ALPN: &[u8] = b"sampler/mcp/1";
+//recent hub lines, admins only
+pub const LOGS_ALPN: &[u8] = b"sampler/logs/1";
 pub const PROFILES_ALPN: &[u8] = b"sampler/profiles/1";
 //unpaired devices sign into a profile
 pub const LOGIN_ALPN: &[u8] = b"sampler/login/1";
@@ -709,6 +711,18 @@ pub enum McpResponse {
     Error {
         message: String,
     },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LogsRequest {
+    Recent { limit: u32 },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LogsResponse {
+    Lines { lines: Vec<String> },
 }
 
 //llama.cpp models on the hub, admins manage them
