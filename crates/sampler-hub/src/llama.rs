@@ -495,6 +495,8 @@ impl Llama {
         }
         self.forced.store(true, Ordering::SeqCst);
         self.inner.lock().unwrap().resolved = None;
+        //the answer already reads installing
+        self.set_state(State::Installing, None);
         self.refresh();
     }
 
