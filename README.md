@@ -1,6 +1,10 @@
-# Sampler-Hub
+# Maestro Sampler
 
-Sampler-Hub is a small self-hosted server that keeps your [Opera](https://github.com/MaestroAI-Company/opera) devices in sync. Install it on a computer you own, pair your phone, desktop and browser, and the hub handles the rest:
+**Sampler** is a protocol for managing AI through a central hub shared with other clients.
+
+**Sampler-Hub** is that hub, as a product: the app that turns a desktop or a server into a Sampler hub.
+
+Sampler-hub is a small self-hosted server that keeps your [Opera](https://github.com/MaestroAI-Company/opera) devices in sync. Install it on a computer you own, pair your phone, desktop and browser, and the hub handles the rest:
 
 - **Sync**: conversations, settings and AI providers move between your devices.
 - **Profiles**: one hub for a home or a flat share. Each person has a profile, sealed end to end: the hub stores it but cannot read it, its owner included.
