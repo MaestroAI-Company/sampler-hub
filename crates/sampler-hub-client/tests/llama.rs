@@ -84,7 +84,7 @@ async fn hub_runs_llama_models() {
     let phone = new_client();
     let hub_ref = pair(&phone, &data_dir).await;
 
-    let catalog = phone.models_catalog(hub_ref.clone()).await.unwrap();
+    let catalog = phone.models_catalog(hub_ref.clone(), false).await.unwrap();
     let small = catalog.iter().min_by_key(|m| m.size).unwrap().clone();
     let files = phone
         .models_files(hub_ref.clone(), small.repo.clone())

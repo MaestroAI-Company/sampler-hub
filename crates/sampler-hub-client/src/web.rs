@@ -314,9 +314,9 @@ impl WebHubClient {
     }
 
     #[wasm_bindgen(js_name = modelsCatalog)]
-    pub fn models_catalog(&self, hub: JsValue) -> Result<Promise, JsValue> {
+    pub fn models_catalog(&self, hub: JsValue, refresh: bool) -> Result<Promise, JsValue> {
         let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
-        Ok(promise(async move { inner.models_catalog(hub).await }))
+        Ok(promise(async move { inner.models_catalog(hub, refresh).await }))
     }
 
     #[wasm_bindgen(js_name = modelsSearch)]

@@ -127,6 +127,7 @@ pub struct HubSettings {
     pub mcp_servers: bool,
     pub models: bool,
     pub models_nightly: bool,
+    pub models_huggingface: bool,
     pub ctx_size: u32,
     pub keep_alive: u32,
     pub parallel: u32,
@@ -230,6 +231,8 @@ pub struct LlamaStatus {
     pub downloads: Vec<ModelDownload>,
     pub cpu: Option<f32>,
     pub memory: Option<u64>,
+    pub total_memory: Option<u64>,
+    pub disk_room: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -901,8 +904,12 @@ impl HubClient {
             .await
     }
 
-    pub async fn models_catalog(&self, hub: PairedHub) -> Result<Vec<CatalogModel>, HubError> {
-        match self.models(&hub, ModelsRequest::Catalog).await? {
+    pub async fn models_catalog(
+        &self,
+        hub: PairedHub,
+        refresh: bool,
+    ) -> Result<Vec<CatalogModel>, HubError> {
+        match self.models(&hub, ModelsRequest::Catalog { refresh }).await? {
             ModelsResponse::Catalog { models } => Ok(models
                 .into_iter()
                 .map(|m| CatalogModel {
@@ -1038,6 +1045,7 @@ impl HubClient {
             mcp_servers: settings.mcp_servers,
             models: settings.models,
             models_nightly: settings.models_nightly,
+            models_huggingface: settings.models_huggingface,
             ctx_size: settings.ctx_size,
             keep_alive: settings.keep_alive,
             parallel: settings.parallel,
@@ -1668,6 +1676,8 @@ impl HubClient {
                     .collect(),
                 cpu: status.usage.map(|u| u.cpu),
                 memory: status.usage.map(|u| u.memory),
+                total_memory: status.total_memory,
+                disk_room: status.disk_room,
             }),
             other => Err(HubError::Internal(format!("unexpected answer {other:?}"))),
         }
@@ -1844,6 +1854,7 @@ impl From<ProtoSettings> for HubSettings {
             mcp_servers: settings.mcp_servers,
             models: settings.models,
             models_nightly: settings.models_nightly,
+            models_huggingface: settings.models_huggingface,
             ctx_size: settings.ctx_size,
             keep_alive: settings.keep_alive,
             parallel: settings.parallel,

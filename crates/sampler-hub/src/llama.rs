@@ -1,11 +1,12 @@
 //llama.cpp on the hub, one llama-server in router mode
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use futures_util::StreamExt;
 use sampler_hub_proto::{
     CatalogModel, HubSettings, HubUsage, InstalledModel, LlamaStatus, ModelDownload, ModelFile,
     ModelOptions, ModelRepo, ModelsRequest, ModelsResponse, SCOPE_ADMIN, read_frame, write_frame,
@@ -35,6 +36,37 @@ const START_TIMEOUT: Duration = Duration::from_secs(60);
 const START_POLL: Duration = Duration::from_millis(300);
 //spare github calls between restarts
 const RESOLVE_TTL: Duration = Duration::from_secs(30 * 60);
+//a day between two catalog lookups
+const CATALOG_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const CATALOG_LISTED: &str = "100";
+const CATALOG_MAX: usize = 24;
+const FAMILY_MAX: usize = 3;
+//tiny files are test artifacts
+const MIN_MODEL_BYTES: u64 = 50_000_000;
+//room kept free beside a download
+const DISK_HEADROOM: u64 = 1_000_000_000;
+//deepseek matches before qwen
+const FAMILIES: [&str; 12] = [
+    "deepseek", "gemma", "qwen", "smollm", "phi-", "phi3", "phi4", "lfm", "llama", "ministral",
+    "mistral", "granite",
+];
+//makers and the quantizers they trust
+const AUTHORS: [&str; 12] = [
+    "ggml-org",
+    "unsloth",
+    "bartowski",
+    "lmstudio-community",
+    "Qwen",
+    "google",
+    "microsoft",
+    "mistralai",
+    "ibm-granite",
+    "LiquidAI",
+    "HuggingFaceTB",
+    "deepseek-ai",
+];
+//not chat models or odd builds
+const SKIPPED_NAMES: [&str; 6] = ["embed", "rerank", "mtp", "tts", "asr", "image"];
 
 //official builds from the model makers, smallest first
 const CATALOG: [(&str, &str, &str, u64); 11] = [
@@ -146,9 +178,91 @@ fn total_memory() -> u64 {
     system.total_memory()
 }
 
+//free space of the path volume
+fn free_disk(path: &Path) -> Option<u64> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disks
+        .list()
+        .iter()
+        .filter(|disk| path.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        .map(|disk| disk.available_space())
+}
+
+//what a new download may take
+fn disk_room(free: u64, reserved: u64) -> u64 {
+    free.saturating_sub(DISK_HEADROOM).saturating_sub(reserved)
+}
+
+//repo name without prefix and suffix
+fn repo_name(repo: &str) -> String {
+    let name = repo.rsplit('/').next().unwrap_or(repo);
+    let name = match name.len().checked_sub(5) {
+        Some(at) if name.is_char_boundary(at) && name[at..].eq_ignore_ascii_case("-gguf") => {
+            &name[..at]
+        }
+        _ => name,
+    };
+    //some quantizers prefix the maker
+    match name.split_once('_') {
+        Some((maker, rest)) if rest.to_lowercase().starts_with(&maker.to_lowercase()) => rest,
+        _ => name,
+    }
+    .to_string()
+}
+
+//mirrors of one model share a key
+fn model_key(repo: &str) -> String {
+    repo_name(repo).to_lowercase()
+}
+
+fn family_of(name: &str) -> Option<&'static str> {
+    let name = name.to_lowercase();
+    FAMILIES.into_iter().find(|family| name.contains(family))
+}
+
+//trusted known chat models
+fn well_known(model: &HfModel) -> bool {
+    let Some((author, _)) = model.id.split_once('/') else {
+        return false;
+    };
+    let name = model_key(&model.id);
+    model.gated == serde_json::Value::Bool(false)
+        && AUTHORS.contains(&author)
+        && matches!(
+            model.pipeline_tag.as_deref(),
+            None | Some("text-generation") | Some("image-text-to-text")
+        )
+        && family_of(&name).is_some()
+        && !SKIPPED_NAMES.iter().any(|skipped| name.contains(skipped))
+}
+
+//q4 keeps quality at quarter size
+fn pick_quant(files: &[ModelFile]) -> Option<&ModelFile> {
+    let big = || files.iter().filter(|f| f.size >= MIN_MODEL_BYTES);
+    big()
+        .find(|f| f.file.to_lowercase().contains("q4_k_m"))
+        .or_else(|| big().find(|f| f.file.to_lowercase().contains("q4")))
+}
+
+//hand picked list stays base
+fn merge(base: Vec<CatalogModel>, extra: Vec<CatalogModel>) -> Vec<CatalogModel> {
+    let mut merged = base;
+    for model in extra {
+        let key = model_key(&model.repo);
+        let known = merged
+            .iter()
+            .any(|m| m.file == model.file || model_key(&m.repo) == key);
+        if !known {
+            merged.push(model);
+        }
+    }
+    merged
+}
+
 async fn tree(http: &reqwest::Client, repo: &str) -> Result<Vec<HfEntry>> {
     Ok(http
-        .get(format!("{HF}/api/models/{repo}/tree/main"))
+        .get(format!("{HF}/api/models/{repo}/tree/main?recursive=true"))
         .send()
         .await?
         .error_for_status()?
@@ -225,6 +339,8 @@ pub struct Llama {
     enabled: AtomicBool,
     //release pointer or newest nightly
     nightly: AtomicBool,
+    //allowed to query hugging face
+    huggingface: AtomicBool,
     //next lookup ignores the switch
     forced: AtomicBool,
     //zero means none
@@ -233,6 +349,7 @@ pub struct Llama {
     usage: crate::usage::Usage,
     options: Mutex<ModelOptions>,
     //one catalog refresh at a time
+    catalog_refresh: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for Llama {
@@ -242,9 +359,139 @@ impl std::fmt::Debug for Llama {
 }
 
 impl Llama {
-    //hand picked and flagged for this machine
-    pub fn catalog(&self) -> Vec<CatalogModel> {
-        flag_models(static_catalog(), total_memory())
+    fn catalog_path(&self) -> PathBuf {
+        self.dir.join("catalog.json")
+    }
+
+    //no lookup before agreement
+    fn lookup_allowed(&self, explicit: bool) -> bool {
+        self.huggingface.load(Ordering::SeqCst) && (explicit || !crate::update::checks_disabled())
+    }
+
+    fn catalog_fresh(&self) -> bool {
+        std::fs::metadata(self.catalog_path())
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age < CATALOG_TTL)
+    }
+
+    fn cached_catalog(&self) -> Vec<CatalogModel> {
+        let cached: Vec<CatalogModel> = std::fs::read(self.catalog_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        flag_models(merge(static_catalog(), cached), total_memory())
+    }
+
+    //cache first, refresh behind
+    pub fn catalog(self: &Arc<Self>) -> Vec<CatalogModel> {
+        if self.lookup_allowed(false) && !self.catalog_fresh() {
+            let llama = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = llama.refresh_catalog().await {
+                    warn!("could not refresh the model catalog: {e:#}");
+                }
+            });
+        }
+        self.cached_catalog()
+    }
+
+    //refresh first on open
+    pub async fn open_catalog(self: &Arc<Self>) -> Vec<CatalogModel> {
+        if self.lookup_allowed(true)
+            && !self.catalog_fresh()
+            && let Err(e) = self.refresh_catalog().await
+        {
+            warn!("could not refresh the model catalog: {e:#}");
+        }
+        self.cached_catalog()
+    }
+
+    //popular models, one file each
+    async fn refresh_catalog(&self) -> Result<()> {
+        let Ok(_running) = self.catalog_refresh.try_lock() else {
+            return Ok(());
+        };
+        let url = reqwest::Url::parse_with_params(
+            &format!("{HF}/api/models"),
+            &[
+                ("filter", "gguf"),
+                ("sort", "downloads"),
+                ("direction", "-1"),
+                ("limit", CATALOG_LISTED),
+                ("expand[]", "downloads"),
+                ("expand[]", "gated"),
+                ("expand[]", "pipeline_tag"),
+            ],
+        )?;
+        let listed: Vec<HfModel> = self
+            .http
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        //top mirror wins per family
+        //base list takes no slot
+        let mut keys: std::collections::HashSet<String> =
+            static_catalog().iter().map(|m| model_key(&m.repo)).collect();
+        let mut per_family: HashMap<&str, usize> = HashMap::new();
+        let mut repos = Vec::new();
+        for model in listed.iter().filter(|m| well_known(m)) {
+            let name = model_key(&model.id);
+            let family = family_of(&name).unwrap_or_default();
+            let count = per_family.entry(family).or_default();
+            if *count >= FAMILY_MAX || !keys.insert(name) {
+                continue;
+            }
+            *count += 1;
+            repos.push(model.id.clone());
+            if repos.len() == CATALOG_MAX {
+                break;
+            }
+        }
+
+        let found: Vec<Option<CatalogModel>> = futures_util::stream::iter(repos)
+            .map(|repo| async move {
+                let files = self.files(&repo).await.ok()?;
+                let picked = pick_quant(&files)?;
+                Some(CatalogModel {
+                    name: repo_name(&repo),
+                    repo,
+                    file: picked.file.clone(),
+                    size: picked.size,
+                    fits: false,
+                    recommended: false,
+                })
+            })
+            .buffer_unordered(4)
+            .collect()
+            .await;
+        let models: Vec<CatalogModel> = found.into_iter().flatten().collect();
+        //empty answer keeps old cache
+        ensure!(!models.is_empty(), "no usable model found");
+        std::fs::create_dir_all(&self.dir)?;
+        std::fs::write(self.catalog_path(), serde_json::to_vec(&models)?)?;
+        info!("model catalog refreshed with {} models", models.len());
+        Ok(())
+    }
+
+    //room left for downloads
+    fn disk_room(&self, except: Option<&str>) -> Option<u64> {
+        let free = free_disk(&self.dir)?;
+        let reserved = self
+            .inner
+            .lock()
+            .unwrap()
+            .downloads
+            .iter()
+            .filter(|(file, d)| d.error.is_none() && Some(file.as_str()) != except)
+            .map(|(_, d)| d.total.saturating_sub(d.received))
+            .sum();
+        Some(disk_room(free, reserved))
     }
 }
 
@@ -267,6 +514,11 @@ struct HfModel {
     id: String,
     #[serde(default)]
     downloads: u64,
+    //false or gate kind
+    #[serde(default)]
+    gated: serde_json::Value,
+    #[serde(default)]
+    pipeline_tag: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -305,11 +557,13 @@ impl Llama {
             restarting: tokio::sync::Mutex::new(()),
             enabled: AtomicBool::new(true),
             nightly: AtomicBool::new(false),
+            huggingface: AtomicBool::new(false),
             forced: AtomicBool::new(false),
             attached: AtomicU16::new(0),
             bundled: std::sync::OnceLock::new(),
             usage: Default::default(),
             options: Mutex::new(HubSettings::default().model_options()),
+            catalog_refresh: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -327,6 +581,10 @@ impl Llama {
     //read at the next restart
     pub fn set_nightly(&self, on: bool) {
         self.nightly.store(on, Ordering::SeqCst);
+    }
+
+    pub fn set_huggingface(&self, on: bool) {
+        self.huggingface.store(on, Ordering::SeqCst);
     }
 
     fn models_dir(&self) -> PathBuf {
@@ -398,7 +656,8 @@ impl Llama {
                 let (file, size) = if entry.path().is_dir() {
                     //router wants projector beside model
                     let file = format!("{name}.gguf");
-                    let size = multimodal_size(&entry.path(), &file)?;
+                    let size = multimodal_size(&entry.path(), &file)
+                        .or_else(|| split_size(&entry.path(), &file))?;
                     (file, size)
                 } else {
                     (name, entry.metadata().ok()?.len())
@@ -469,9 +728,13 @@ impl Llama {
             installed,
             downloads,
             usage: None,
+            total_memory: None,
+            disk_room: None,
         };
         drop(inner);
         LlamaStatus {
+            total_memory: Some(total_memory()).filter(|total| *total > 0),
+            disk_room: self.disk_room(None),
             usage: pid
                 .and_then(|pid| self.usage.measure(&[pid]).into_iter().next())
                 .map(|load| HubUsage {
@@ -908,20 +1171,15 @@ impl Llama {
             .collect())
     }
 
-    //chat models only, split files are left out
+    //chat models only, shards count as one
     pub async fn files(&self, repo: &str) -> Result<Vec<ModelFile>> {
         check_repo(repo)?;
         let entries = tree(&self.http, repo).await?;
-        Ok(entries
+        Ok(repo_models(entries)
             .into_iter()
-            .filter(|e| e.kind == "file" && check_file(&e.path).is_ok())
-            .filter(|e| !COMPANIONS.iter().any(|p| e.path.starts_with(p)))
-            //some repos suffix the vision projector
-            .filter(|e| !e.path.contains("-mmproj"))
-            .filter(|e| !e.path.contains("-of-0"))
-            .map(|e| ModelFile {
-                file: e.path,
-                size: e.size,
+            .map(|m| ModelFile {
+                file: m.name,
+                size: m.size,
             })
             .collect())
     }
@@ -971,23 +1229,59 @@ impl Llama {
 
     //resumes a partial file left by a restart
     async fn fetch(&self, repo: &str, file: &str) -> Result<()> {
+        //root file if lookup fails
+        let paths = tree(&self.http, repo)
+            .await
+            .map(repo_models)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|m| m.name == file)
+            .map_or_else(|| vec![(file.to_string(), 0)], |m| m.paths);
+        if paths.len() > 1 {
+            //router wants shards in one folder
+            let dir = self.models_dir().join(file.trim_end_matches(".gguf"));
+            let overall = paths.iter().map(|(_, size)| size).sum();
+            let mut done = 0;
+            for (path, size) in &paths {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                //a restart keeps the finished shards
+                if !dir.join(name).exists() {
+                    self.fetch_into(repo, path, &dir, file, done, overall).await?;
+                }
+                done += size;
+            }
+            return Ok(());
+        }
+        let path = &paths[0].0;
         let Some(projector) = companion(repo, file) else {
-            return self.fetch_into(repo, file, &self.models_dir()).await;
+            return self
+                .fetch_into(repo, path, &self.models_dir(), file, 0, 0)
+                .await;
         };
         //router pairs projector by folder
         let dir = self.models_dir().join(file.trim_end_matches(".gguf"));
         //model last so install is complete
-        self.fetch_into(repo, &projector, &dir).await?;
-        self.fetch_into(repo, file, &dir).await
+        self.fetch_into(repo, &projector, &dir, &projector, 0, 0)
+            .await?;
+        self.fetch_into(repo, path, &dir, file, 0, 0).await
     }
 
-    async fn fetch_into(&self, repo: &str, file: &str, dir: &Path) -> Result<()> {
+    //name keys the progress
+    async fn fetch_into(
+        &self,
+        repo: &str,
+        remote: &str,
+        dir: &Path,
+        name: &str,
+        done: u64,
+        overall: u64,
+    ) -> Result<()> {
         std::fs::create_dir_all(dir)?;
+        let file = remote.rsplit('/').next().unwrap_or(remote);
         let part = dir.join(format!("{file}.part"));
-        //progress keyed by model name
-        let tracked = file.strip_prefix("mmproj-").unwrap_or(file);
+        let tracked = name.strip_prefix("mmproj-").unwrap_or(name);
         let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        let mut request = self.http.get(format!("{HF}/{repo}/resolve/main/{file}"));
+        let mut request = self.http.get(format!("{HF}/{repo}/resolve/main/{remote}"));
         if have > 0 {
             request = request.header("range", format!("bytes={have}-"));
         }
@@ -996,6 +1290,15 @@ impl Llama {
             have = 0;
         }
         let total = have + response.content_length().unwrap_or(0);
+        //refused before any byte is written
+        let needed = total.saturating_sub(have);
+        if let Some(room) = self.disk_room(Some(tracked)) {
+            ensure!(
+                needed <= room,
+                "not enough disk space on the hub, {:.1} GB needed",
+                needed as f64 / 1e9
+            );
+        }
         let mut out = tokio::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -1003,18 +1306,20 @@ impl Llama {
             .truncate(have == 0)
             .open(&part)
             .await?;
+        //one bar for all shards
+        let shown = if overall > 0 { overall } else { total };
         let mut received = have;
-        self.progress(tracked, received, total);
+        self.progress(tracked, done + received, shown);
         while let Some(chunk) = response.chunk().await? {
             out.write_all(&chunk).await?;
             received += chunk.len() as u64;
-            self.progress(tracked, received, total);
+            self.progress(tracked, done + received, shown);
         }
         out.flush().await?;
         drop(out);
         ensure!(total == 0 || received == total, "the download ended early");
         if !file.starts_with("mmproj-") {
-            self.set_source(file, Some(repo))?;
+            self.set_source(name, Some(repo))?;
         }
         std::fs::rename(&part, dir.join(file))?;
         Ok(())
@@ -1037,7 +1342,8 @@ impl Llama {
         let _ = std::fs::remove_file(self.models_dir().join(format!("{file}.part")));
         //drop half downloaded folder
         let dir = self.models_dir().join(file.trim_end_matches(".gguf"));
-        if dir.is_dir() && multimodal_size(&dir, file).is_none() {
+        if dir.is_dir() && multimodal_size(&dir, file).is_none() && split_size(&dir, file).is_none()
+        {
             let _ = std::fs::remove_dir_all(dir);
         }
         Ok(())
@@ -1081,6 +1387,89 @@ fn multimodal_size(dir: &Path, file: &str) -> Option<u64> {
         .ok()?
         .len();
     Some(model + projector)
+}
+
+//stem, index and count
+fn shard_of(name: &str) -> Option<(String, u32, u32)> {
+    let (rest, total) = name.strip_suffix(".gguf")?.rsplit_once("-of-")?;
+    let (stem, index) = rest.rsplit_once('-')?;
+    let number = |s: &str| -> Option<u32> {
+        if s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse().ok()
+        } else {
+            None
+        }
+    };
+    Some((format!("{stem}.gguf"), number(index)?, number(total)?))
+}
+
+//none unless every shard exists
+fn split_size(dir: &Path, file: &str) -> Option<u64> {
+    let mut size = 0;
+    let mut shards = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some((joined, _, total)) = shard_of(&name)
+            && joined == file
+        {
+            size += entry.metadata().ok()?.len();
+            shards.push(total);
+        }
+    }
+    let total = *shards.first()?;
+    (shards.len() == total as usize && shards.iter().all(|t| *t == total)).then_some(size)
+}
+
+//one path per shard
+struct RepoModel {
+    name: String,
+    size: u64,
+    paths: Vec<(String, u64)>,
+}
+
+//quants may be nested or split
+fn repo_models(entries: Vec<HfEntry>) -> Vec<RepoModel> {
+    let mut models = Vec::new();
+    let mut split: BTreeMap<String, Vec<(u32, u32, String, u64)>> = BTreeMap::new();
+    for entry in entries.into_iter().filter(|e| e.kind == "file") {
+        let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+        if !name.ends_with(".gguf")
+            || COMPANIONS.iter().any(|p| name.starts_with(p))
+            //some repos suffix the vision projector
+            || name.contains("-mmproj")
+        {
+            continue;
+        }
+        if let Some((joined, index, total)) = shard_of(name) {
+            split
+                .entry(joined)
+                .or_default()
+                .push((index, total, entry.path, entry.size));
+        } else if check_file(name).is_ok() {
+            models.push(RepoModel {
+                name: name.to_string(),
+                size: entry.size,
+                paths: vec![(entry.path, entry.size)],
+            });
+        }
+    }
+    for (name, mut shards) in split {
+        shards.sort();
+        let total = shards[0].1;
+        let complete = shards.len() == total as usize
+            && shards
+                .iter()
+                .enumerate()
+                .all(|(i, s)| s.1 == total && s.0 as usize == i + 1);
+        if complete && check_file(&name).is_ok() {
+            models.push(RepoModel {
+                name,
+                size: shards.iter().map(|s| s.3).sum(),
+                paths: shards.into_iter().map(|s| (s.2, s.3)).collect(),
+            });
+        }
+    }
+    models
 }
 
 //one preset per multimodal model
@@ -1333,8 +1722,12 @@ impl Models {
             status: llama.status(),
         };
         Ok(match request {
-            ModelsRequest::Catalog => ModelsResponse::Catalog {
-                models: self.llama.catalog(),
+            ModelsRequest::Catalog { refresh } => ModelsResponse::Catalog {
+                models: if refresh {
+                    self.llama.open_catalog().await
+                } else {
+                    self.llama.catalog()
+                },
             },
             ModelsRequest::Search { query } => ModelsResponse::Repos {
                 repos: self.llama.search(&query).await?,
@@ -1378,6 +1771,27 @@ impl Models {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_shards_make_one_model() {
+        let entry = |path: &str, size| HfEntry {
+            kind: "file".into(),
+            path: path.into(),
+            size,
+        };
+        let models = repo_models(vec![
+            entry("mmproj-F16.gguf", 1),
+            entry("Q8_0/m-Q8_0.gguf", 8),
+            entry("UD-Q4/m-UD-Q4-00002-of-00002.gguf", 3),
+            entry("UD-Q4/m-UD-Q4-00001-of-00002.gguf", 5),
+            entry("UD-Q2/m-UD-Q2-00001-of-00002.gguf", 2),
+            entry("MTP/mtp-m.gguf", 1),
+        ]);
+        let found: Vec<_> = models.iter().map(|m| (m.name.as_str(), m.size)).collect();
+        //incomplete shards are left out
+        assert_eq!(found, [("m-Q8_0.gguf", 8), ("m-UD-Q4.gguf", 8)]);
+        assert_eq!(models[1].paths[0].0, "UD-Q4/m-UD-Q4-00001-of-00002.gguf");
+    }
 
     #[test]
     fn names_stay_inside_the_models_dir() {
@@ -1550,7 +1964,120 @@ reasoning = off
         let status = llama.status();
         assert_eq!(status.channel.as_deref(), Some("nightly"));
         assert!(status.build.is_none());
+        assert!(status.total_memory.is_some());
+        assert!(status.disk_room.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hf(id: &str, gated: serde_json::Value, pipeline: Option<&str>) -> HfModel {
+        HfModel {
+            id: id.into(),
+            downloads: 0,
+            gated,
+            pipeline_tag: pipeline.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn well_known_families_only() {
+        let open = || serde_json::Value::Bool(false);
+        assert!(well_known(&hf("unsloth/Qwen3-8B-GGUF", open(), None)));
+        assert!(well_known(&hf("ggml-org/gemma-4-E2B-it-GGUF", open(), Some("image-text-to-text"))));
+        //each rejected kind must fail
+        assert!(!well_known(&hf("someone/Qwen3-8B-GGUF", open(), None)));
+        assert!(!well_known(&hf("unsloth/Qwen3-8B-GGUF", "auto".into(), None)));
+        assert!(!well_known(&hf("unsloth/Qwen3-8B-GGUF", open(), Some("text-to-speech"))));
+        assert!(!well_known(&hf("unsloth/Hermes-3-GGUF", open(), None)));
+        assert!(!well_known(&hf("unsloth/Qwen3-Embedding-8B-GGUF", open(), None)));
+    }
+
+    #[test]
+    fn mirrors_share_a_key() {
+        assert_eq!(model_key("bartowski/Qwen_Qwen3-8B-GGUF"), "qwen3-8b");
+        assert_eq!(model_key("unsloth/Qwen3-8B-GGUF"), "qwen3-8b");
+        assert_eq!(repo_name("unsloth/Qwen3-8B-GGUF"), "Qwen3-8B");
+        assert_eq!(repo_name("ggml-org/gemma-4-E2B-it-GGUF"), "gemma-4-E2B-it");
+    }
+
+    #[test]
+    fn quant_prefers_q4_k_m() {
+        let file = |name: &str, size: u64| ModelFile {
+            file: name.into(),
+            size,
+        };
+        let gb = 1_000_000_000;
+        let files = [
+            file("m-Q8_0.gguf", 8 * gb),
+            file("m-Q4_0.gguf", 4 * gb),
+            file("m-Q4_K_M.gguf", 5 * gb),
+        ];
+        assert_eq!(pick_quant(&files).unwrap().file, "m-Q4_K_M.gguf");
+        assert_eq!(pick_quant(&files[..2]).unwrap().file, "m-Q4_0.gguf");
+        assert!(pick_quant(&files[..1]).is_none());
+        //tiny test files are skipped
+        assert!(pick_quant(&[file("m-Q4_K_M.gguf", 1000)]).is_none());
+    }
+
+    #[test]
+    fn static_catalog_is_the_base() {
+        let base = static_catalog();
+        assert_eq!(merge(base.clone(), Vec::new()).len(), base.len());
+        let first = base[0].clone();
+        let mirror = CatalogModel {
+            repo: format!("mirror/{}", first.repo.rsplit('/').next().unwrap()),
+            file: "other.gguf".into(),
+            ..first.clone()
+        };
+        let fresh = CatalogModel {
+            repo: "unsloth/Qwen3-8B-GGUF".into(),
+            file: "Qwen3-8B-Q4_K_M.gguf".into(),
+            ..first
+        };
+        let merged = merge(base.clone(), vec![mirror, fresh]);
+        assert_eq!(merged.len(), base.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn cached_catalog_is_served() {
+        let dir = std::env::temp_dir().join(format!("sampler-hub-catalog-{}", std::process::id()));
+        let llama = Llama::new(&dir, crate::secrets::http_client().unwrap());
+        let cached = CatalogModel {
+            repo: "unsloth/Qwen3-8B-GGUF".into(),
+            file: "Qwen3-8B-Q4_K_M.gguf".into(),
+            name: "Qwen3-8B".into(),
+            size: 5_000_000_000,
+            fits: false,
+            recommended: false,
+        };
+        std::fs::create_dir_all(llama.catalog_path().parent().unwrap()).unwrap();
+        std::fs::write(llama.catalog_path(), serde_json::to_vec(&[&cached]).unwrap()).unwrap();
+        let models = llama.catalog();
+        assert!(models.iter().any(|m| m.file == cached.file));
+        assert_eq!(models.len(), static_catalog().len() + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lookups_wait_for_the_agreement() {
+        let dir = std::env::temp_dir().join(format!("sampler-hub-consent-{}", std::process::id()));
+        let llama = Llama::new(&dir, crate::secrets::http_client().unwrap());
+        assert!(!llama.lookup_allowed(true));
+        llama.set_huggingface(true);
+        assert!(llama.lookup_allowed(true));
+        //explicit ignores automatic checks
+        crate::update::set_automatic(false);
+        assert!(!llama.lookup_allowed(false));
+        assert!(llama.lookup_allowed(true));
+        crate::update::set_automatic(true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_room_keeps_headroom() {
+        let gb = 1_000_000_000;
+        assert_eq!(disk_room(10 * gb, 3 * gb), 6 * gb);
+        assert_eq!(disk_room(gb / 2, 0), 0);
+        assert!(free_disk(&std::env::temp_dir()).is_some());
     }
 }
 

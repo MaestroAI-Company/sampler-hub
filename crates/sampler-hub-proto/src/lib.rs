@@ -185,6 +185,8 @@ pub struct HubSettings {
     pub models: bool,
     //follows the newest llama.cpp nightly
     pub models_nightly: bool,
+    //admin allowed hugging face lookups
+    pub models_huggingface: bool,
     //llama.cpp context in tokens, 0 takes the model's own
     pub ctx_size: u32,
     //idle seconds before a model unloads, 0 keeps it loaded
@@ -221,6 +223,7 @@ impl Default for HubSettings {
             mcp_servers: true,
             models: true,
             models_nightly: false,
+            models_huggingface: false,
             ctx_size: 0,
             keep_alive: 300,
             parallel: 0,
@@ -729,7 +732,11 @@ pub enum LogsResponse {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelsRequest {
-    Catalog,
+    //refresh ignores automatic checks
+    Catalog {
+        #[serde(default)]
+        refresh: bool,
+    },
     Search { query: String },
     Files { repo: String },
     Download { repo: String, file: String },
@@ -813,6 +820,12 @@ pub struct LlamaStatus {
     //llama-server with its model processes
     #[serde(default)]
     pub usage: Option<HubUsage>,
+    //none when unknown
+    #[serde(default)]
+    pub total_memory: Option<u64>,
+    //room left for downloads
+    #[serde(default)]
+    pub disk_room: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1046,6 +1059,7 @@ mod tests {
         )
         .unwrap();
         assert!(!settings.models_nightly);
+        assert!(!settings.models_huggingface);
         assert!(settings.update_checks);
     }
 
