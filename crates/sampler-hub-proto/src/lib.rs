@@ -755,7 +755,7 @@ pub enum ModelsResponse {
     Catalog { models: Vec<CatalogModel> },
     Repos { repos: Vec<ModelRepo> },
     Files { files: Vec<ModelFile> },
-    Status { status: LlamaStatus },
+    Status { status: Box<LlamaStatus> },
     Error { message: String },
 }
 

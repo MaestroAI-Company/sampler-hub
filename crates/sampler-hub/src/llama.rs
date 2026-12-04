@@ -1719,7 +1719,7 @@ impl Protocol for Models {
 impl Models {
     async fn handle(&self, request: ModelsRequest) -> Result<ModelsResponse> {
         let status = |llama: &Llama| ModelsResponse::Status {
-            status: llama.status(),
+            status: Box::new(llama.status()),
         };
         Ok(match request {
             ModelsRequest::Catalog { refresh } => ModelsResponse::Catalog {
