@@ -1,13 +1,15 @@
-## Hub logs
+## More models in the catalog
 
-Admins can read the recent lines the hub wrote since it started, from the Sampler page in Opera. They can view them, export them, and add the warnings to a bug report. Opera shows an update message on older hubs.
+The model catalog now grows beyond the hand picked list. Once an admin agrees in Opera, the hub adds popular chat models from Hugging Face (Qwen, Gemma, Llama, Mistral, DeepSeek and more), one Q4 file each, from trusted makers only. The list is kept for a day.
 
-Update Opera to read the logs.
+The hub never contacts Hugging Face for the catalog before an admin agrees. After that, it refreshes on its own when update checks are on, otherwise only when an admin opens the models page in Opera.
 
-## Check llama.cpp updates
+Update Opera to get the agreement prompt and the longer catalog.
 
-Opera can ask the hub whether a newer llama.cpp build exists without restarting it. The hub looks it up on GitHub on demand, even when automatic update checks are turned off, and only installs when an admin confirms in Opera.
+## Disk and memory checks
 
-Update Opera to get the "Check for updates" button for llama.cpp.
+The hub refuses a download before writing anything when the disk lacks room, and keeps 1 GB free. Opera shows the room left and warns when a model is larger than half of the hub memory.
 
-The hub can also install llama.cpp before any model is downloaded, when an admin asks for it in Opera.
+## Split models
+
+Models cut in several files (`-00001-of-00002.gguf`), even in sub folders, show up as one model with one progress bar. Finished parts are kept when a download restarts.
