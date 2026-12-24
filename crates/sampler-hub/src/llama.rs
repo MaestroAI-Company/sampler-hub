@@ -1,7 +1,7 @@
 //llama.cpp on the hub, one llama-server in router mode
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,7 @@ const REALTIME_BUILD: u64 = 11960;
 const SEARCH_LIMIT: &str = "20";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const START_POLL: Duration = Duration::from_millis(300);
+const DEFAULT_CTX_SIZE: u32 = 8192;
 //spare github calls between restarts
 const RESOLVE_TTL: Duration = Duration::from_secs(30 * 60);
 //a day between two catalog lookups
@@ -172,7 +173,7 @@ fn flag_models(mut models: Vec<CatalogModel>, total_memory: u64) -> Vec<CatalogM
     models
 }
 
-fn total_memory() -> u64 {
+fn host_memory() -> u64 {
     let mut system = sysinfo::System::new();
     system.refresh_memory();
     system.total_memory()
@@ -297,6 +298,98 @@ struct Download {
     task: Option<JoinHandle<()>>,
 }
 
+struct ServerProcess {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl ServerProcess {
+    fn spawn(command: &mut Command) -> Result<Self> {
+        let child = command.spawn()?;
+        #[cfg(windows)]
+        let job = assign_job(&child);
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn stop(mut self) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::HANDLE;
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+            if let Some(job) = self.job.take() {
+                unsafe { TerminateJobObject(job.as_raw_handle() as HANDLE, 1) };
+                drop(job);
+            }
+            let _ = self.child.start_kill();
+            if let Some(raw) = self.child.raw_handle() {
+                unsafe { WaitForSingleObject(raw as HANDLE, 5000) };
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+#[cfg(windows)]
+//job object kills child workers together
+fn assign_job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    let raw_proc = child.raw_handle()?;
+    let raw_job = unsafe { CreateJobObjectW(null(), null()) };
+    if raw_job.is_null() {
+        return None;
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(raw_job as _) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let set = unsafe {
+        SetInformationJobObject(
+            raw_job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if set == 0 {
+        return None;
+    }
+    let assigned = unsafe { AssignProcessToJobObject(job.as_raw_handle() as HANDLE, raw_proc as HANDLE) };
+    if assigned == 0 {
+        return None;
+    }
+    Some(job)
+}
+
 struct Inner {
     state: State,
     backend: Option<String>,
@@ -304,9 +397,18 @@ struct Inner {
     latest: Option<String>,
     message: Option<String>,
     port: Option<u16>,
-    child: Option<Child>,
+    child: Option<ServerProcess>,
+    running: Option<(ModelOptions, bool)>,
+    running_models: Option<Vec<(String, u64, Option<String>)>>,
     downloads: HashMap<String, Download>,
     resolved: Option<Resolved>,
+}
+
+fn model_snapshot(models: &[InstalledModel]) -> Vec<(String, u64, Option<String>)> {
+    models
+        .iter()
+        .map(|m| (m.file.clone(), m.size, m.repo.clone()))
+        .collect()
 }
 
 //build tag with its check time
@@ -336,7 +438,9 @@ pub struct Llama {
     //one restart at a time
     restarting: tokio::sync::Mutex<()>,
     //the hub wide models setting
-    enabled: AtomicBool,
+    hub_enabled: AtomicBool,
+    //local desktop provider demand
+    desktop_enabled: AtomicBool,
     //release pointer or newest nightly
     nightly: AtomicBool,
     //allowed to query hugging face
@@ -347,7 +451,8 @@ pub struct Llama {
     attached: AtomicU16,
     bundled: std::sync::OnceLock<Bundled>,
     usage: crate::usage::Usage,
-    options: Mutex<ModelOptions>,
+    hub_options: Mutex<ModelOptions>,
+    desktop_ctx_size: AtomicU32,
     //one catalog refresh at a time
     catalog_refresh: tokio::sync::Mutex<()>,
 }
@@ -381,7 +486,7 @@ impl Llama {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        flag_models(merge(static_catalog(), cached), total_memory())
+        flag_models(merge(static_catalog(), cached), host_memory())
     }
 
     //cache first, refresh behind
@@ -551,31 +656,121 @@ impl Llama {
                 message: None,
                 port: None,
                 child: None,
+                running: None,
+                running_models: None,
                 downloads: HashMap::new(),
                 resolved: None,
             }),
             restarting: tokio::sync::Mutex::new(()),
-            enabled: AtomicBool::new(true),
+            hub_enabled: AtomicBool::new(false),
+            desktop_enabled: AtomicBool::new(false),
             nightly: AtomicBool::new(false),
             huggingface: AtomicBool::new(false),
             forced: AtomicBool::new(false),
             attached: AtomicU16::new(0),
             bundled: std::sync::OnceLock::new(),
             usage: Default::default(),
-            options: Mutex::new(HubSettings::default().model_options()),
+            hub_options: Mutex::new(HubSettings::default().model_options()),
+            desktop_ctx_size: AtomicU32::new(DEFAULT_CTX_SIZE),
             catalog_refresh: tokio::sync::Mutex::new(()),
         })
     }
 
-    //off stops the server until turned back on
+    pub fn is_enabled(&self) -> bool {
+        self.hub_enabled.load(Ordering::SeqCst) || self.desktop_enabled.load(Ordering::SeqCst)
+    }
+
+    fn effective_ctx_size(&self) -> u32 {
+        let hub_ctx = if self.hub_enabled.load(Ordering::SeqCst) {
+            self.hub_options.lock().unwrap().ctx_size
+        } else {
+            0
+        };
+        let ctx = if hub_ctx > 0 {
+            hub_ctx
+        } else {
+            self.desktop_ctx_size.load(Ordering::SeqCst)
+        };
+        if ctx > 0 { ctx } else { DEFAULT_CTX_SIZE }
+    }
+
+    fn effective_options(&self) -> ModelOptions {
+        let mut opts = *self.hub_options.lock().unwrap();
+        opts.ctx_size = self.effective_ctx_size();
+        opts
+    }
+
+    fn needs_restart(&self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let current = (self.effective_options(), self.nightly.load(Ordering::SeqCst));
+        let inner = self.inner.lock().unwrap();
+        match inner.state {
+            State::Running | State::Installing => inner.running.as_ref() != Some(&current),
+            State::Failed => true,
+            State::Idle => false,
+        }
+    }
+
+    //child matches current config and models
+    fn server_matches(&self, installed: &[InstalledModel]) -> bool {
+        let current = (self.effective_options(), self.nightly.load(Ordering::SeqCst));
+        let snapshot = model_snapshot(installed);
+        let mut inner = self.inner.lock().unwrap();
+        let matches = inner.state == State::Running
+            && inner.port.is_some()
+            && inner.running.as_ref() == Some(&current)
+            && inner.running_models.as_ref() == Some(&snapshot);
+        matches && inner.child.as_mut().is_some_and(ServerProcess::is_alive)
+    }
+
+    //off stops when all consumers disable
     pub fn set_enabled(self: &Arc<Self>, on: bool) {
-        self.enabled.store(on, Ordering::SeqCst);
-        self.refresh();
+        self.set_hub_enabled(on);
+    }
+
+    pub fn set_hub_enabled(self: &Arc<Self>, on: bool) {
+        let was_enabled = self.is_enabled();
+        self.hub_enabled.store(on, Ordering::SeqCst);
+        let now_enabled = self.is_enabled();
+        if was_enabled != now_enabled || self.needs_restart() {
+            self.refresh();
+        }
+    }
+
+    pub fn set_desktop_enabled(self: &Arc<Self>, on: bool) {
+        let was_enabled = self.is_enabled();
+        self.desktop_enabled.store(on, Ordering::SeqCst);
+        let now_enabled = self.is_enabled();
+        if was_enabled != now_enabled || self.needs_restart() {
+            self.refresh();
+        }
+    }
+
+    //read at the next start
+    pub fn set_desktop_ctx_size(&self, ctx_size: u32) {
+        self.desktop_ctx_size.store(ctx_size, Ordering::SeqCst);
+    }
+
+    //refresh only on effective state changes
+    pub fn configure_desktop(self: &Arc<Self>, enabled: bool, ctx_size: u32) {
+        let before = (self.is_enabled(), self.effective_ctx_size());
+        self.desktop_enabled.store(enabled, Ordering::SeqCst);
+        self.desktop_ctx_size.store(ctx_size, Ordering::SeqCst);
+        let after = (self.is_enabled(), self.effective_ctx_size());
+        if before != after {
+            self.refresh();
+        }
+    }
+
+    pub fn total_memory(&self) -> Option<u64> {
+        Some(host_memory()).filter(|total| *total > 0)
     }
 
     //read at the next start
     pub fn set_options(&self, options: ModelOptions) {
-        *self.options.lock().unwrap() = options;
+        *self.hub_options.lock().unwrap() = options;
     }
 
     //read at the next restart
@@ -672,6 +867,7 @@ impl Llama {
     }
 
     //folders needing a preset
+    #[cfg(test)]
     fn multimodal_names(&self) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(self.models_dir()) else {
             return Vec::new();
@@ -733,7 +929,7 @@ impl Llama {
         };
         drop(inner);
         LlamaStatus {
-            total_memory: Some(total_memory()).filter(|total| *total > 0),
+            total_memory: self.total_memory(),
             disk_room: self.disk_room(None),
             usage: pid
                 .and_then(|pid| self.usage.measure(&[pid]).into_iter().next())
@@ -783,14 +979,20 @@ impl Llama {
         let llama = self.clone();
         tokio::spawn(async move {
             let _one = llama.restarting.lock().await;
-            llama.stop_server();
-            let enabled = llama.enabled.load(Ordering::SeqCst);
+            let enabled = llama.is_enabled();
             //explicit install needs no model
             let wanted = llama.forced.load(Ordering::SeqCst);
-            if !enabled || (llama.installed().is_empty() && !wanted) {
+            let installed = llama.installed();
+            if !enabled || (installed.is_empty() && !wanted) {
+                llama.stop_server();
                 llama.set_state(State::Idle, None);
                 return;
             }
+            //keep healthy server matching current options
+            if !wanted && llama.server_matches(&installed) {
+                return;
+            }
+            llama.stop_server();
             if let Err(e) = llama.install_and_start().await {
                 warn!("llama.cpp did not start: {e:#}");
                 llama.set_state(State::Failed, Some(format!("{e:#}")));
@@ -798,13 +1000,46 @@ impl Llama {
         });
     }
 
+    //ensure local inference server is running
+    pub async fn ensure_ready(self: &Arc<Self>) -> Result<String> {
+        self.desktop_enabled.store(true, Ordering::SeqCst);
+        if self.attached.load(Ordering::SeqCst) != 0
+            && let Some(url) = self.base_url()
+        {
+            return Ok(url);
+        }
+        let _one = self.restarting.lock().await;
+        let installed = self.installed();
+        ensure!(!installed.is_empty(), "no models installed");
+        if self.server_matches(&installed)
+            && let Some(url) = self.base_url()
+        {
+            return Ok(url);
+        }
+        self.stop_server();
+        if let Err(e) = self.install_and_start().await {
+            let message = format!("{e:#}");
+            warn!("llama.cpp did not start: {message}");
+            self.set_state(State::Failed, Some(message.clone()));
+            bail!("{message}");
+        }
+        self.base_url()
+            .ok_or_else(|| anyhow!("llama-server did not report a local port"))
+    }
+
     pub fn stop_server(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        //kill on drop ends the process
-        inner.child = None;
-        inner.port = None;
-        if inner.state == State::Running {
-            inner.state = State::Idle;
+        let proc = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.port = None;
+            inner.running = None;
+            inner.running_models = None;
+            if inner.state == State::Running {
+                inner.state = State::Idle;
+            }
+            inner.child.take()
+        };
+        if let Some(proc) = proc {
+            proc.stop();
         }
     }
 
@@ -1102,12 +1337,16 @@ impl Llama {
     }
 
     async fn start(&self, exe: &Path) -> Result<u16> {
+        ensure!(self.is_enabled(), "llama.cpp disabled");
         let models = self.models_dir();
         std::fs::create_dir_all(&models)?;
         let port = free_port()?;
         let log = std::fs::File::create(self.dir.join("llama-server.log"))?;
         let presets = self.dir.join("presets.ini");
-        std::fs::write(&presets, presets_ini(&self.multimodal_names()))?;
+        let installed = self.installed();
+        std::fs::write(&presets, presets_ini(&installed))?;
+        let options = self.effective_options();
+        let nightly = self.nightly.load(Ordering::SeqCst);
         let mut command = Command::new(exe);
         command
             .arg("--models-dir")
@@ -1116,13 +1355,13 @@ impl Llama {
             .arg(&presets)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .args(["--no-webui", "--models-max", MODELS_MAX])
-            .args(option_args(*self.options.lock().unwrap()))
+            .args(option_args(options))
             .stdout(log.try_clone()?)
             .stderr(log)
             .kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
-        let mut child = command.spawn()?;
+        let mut child = ServerProcess::spawn(&mut command)?;
 
         let url = format!("http://127.0.0.1:{port}/v1/models");
         let deadline = tokio::time::Instant::now() + START_TIMEOUT;
@@ -1140,7 +1379,14 @@ impl Llama {
             );
             tokio::time::sleep(START_POLL).await;
         }
-        self.inner.lock().unwrap().child = Some(child);
+        if !self.is_enabled() {
+            child.stop();
+            bail!("llama-server stopped while starting");
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.child = Some(child);
+        inner.running = Some((options, nightly));
+        inner.running_models = Some(model_snapshot(&installed));
         Ok(port)
     }
 
@@ -1187,27 +1433,54 @@ impl Llama {
     pub fn download(self: &Arc<Self>, repo: String, file: String) -> Result<()> {
         check_repo(&repo)?;
         check_file(&file)?;
+        self.start_download(repo, file.clone(), file, None)
+    }
+
+    pub fn download_for_desktop(
+        self: &Arc<Self>,
+        repo: String,
+        remote_file: String,
+        mmproj_remote: Option<String>,
+    ) -> Result<()> {
+        check_repo(&repo)?;
+        let local_file = check_remote_file(&remote_file)?;
+        if let Some(ref mmproj) = mmproj_remote {
+            check_remote_file(mmproj)?;
+        }
+        self.start_download(repo, remote_file, local_file, mmproj_remote)
+    }
+
+    fn start_download(
+        self: &Arc<Self>,
+        repo: String,
+        remote_file: String,
+        local_file: String,
+        mmproj_remote: Option<String>,
+    ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner
             .downloads
-            .get(&file)
+            .get(&local_file)
             .is_some_and(|d| d.error.is_none())
         {
             return Ok(());
         }
         let llama = self.clone();
         let task = tokio::spawn({
-            let (repo, file) = (repo.clone(), file.clone());
+            let (repo, local_file) = (repo.clone(), local_file.clone());
             async move {
-                match llama.fetch(&repo, &file).await {
+                match llama
+                    .fetch(&repo, &remote_file, &local_file, mmproj_remote.as_deref())
+                    .await
+                {
                     Ok(()) => {
-                        llama.inner.lock().unwrap().downloads.remove(&file);
-                        info!("downloaded {file}");
+                        llama.inner.lock().unwrap().downloads.remove(&local_file);
+                        info!("downloaded {local_file}");
                         llama.refresh();
                     }
                     Err(e) => {
-                        warn!("download of {file} failed: {e:#}");
-                        if let Some(d) = llama.inner.lock().unwrap().downloads.get_mut(&file) {
+                        warn!("download of {local_file} failed: {e:#}");
+                        if let Some(d) = llama.inner.lock().unwrap().downloads.get_mut(&local_file) {
                             d.error = Some(format!("{e:#}"));
                         }
                     }
@@ -1215,7 +1488,7 @@ impl Llama {
             }
         });
         inner.downloads.insert(
-            file,
+            local_file,
             Download {
                 repo,
                 received: 0,
@@ -1228,58 +1501,92 @@ impl Llama {
     }
 
     //resumes a partial file left by a restart
-    async fn fetch(&self, repo: &str, file: &str) -> Result<()> {
-        //root file if lookup fails
-        let paths = tree(&self.http, repo)
-            .await
-            .map(repo_models)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|m| m.name == file)
-            .map_or_else(|| vec![(file.to_string(), 0)], |m| m.paths);
-        if paths.len() > 1 {
-            //router wants shards in one folder
-            let dir = self.models_dir().join(file.trim_end_matches(".gguf"));
-            let overall = paths.iter().map(|(_, size)| size).sum();
-            let mut done = 0;
-            for (path, size) in &paths {
-                let name = path.rsplit('/').next().unwrap_or(path);
-                //a restart keeps the finished shards
-                if !dir.join(name).exists() {
-                    self.fetch_into(repo, path, &dir, file, done, overall).await?;
-                }
-                done += size;
-            }
-            return Ok(());
-        }
-        let path = &paths[0].0;
-        let Some(projector) = companion(repo, file) else {
-            return self
-                .fetch_into(repo, path, &self.models_dir(), file, 0, 0)
-                .await;
-        };
-        //router pairs projector by folder
-        let dir = self.models_dir().join(file.trim_end_matches(".gguf"));
-        //model last so install is complete
-        self.fetch_into(repo, &projector, &dir, &projector, 0, 0)
-            .await?;
-        self.fetch_into(repo, path, &dir, file, 0, 0).await
-    }
-
-    //name keys the progress
-    async fn fetch_into(
+    async fn fetch(
         &self,
         repo: &str,
-        remote: &str,
-        dir: &Path,
-        name: &str,
-        done: u64,
-        overall: u64,
+        remote_file: &str,
+        local_file: &str,
+        mmproj_remote: Option<&str>,
     ) -> Result<()> {
+        let entries = tree(&self.http, repo).await.unwrap_or_default();
+        let plan = plan_download(
+            &self.models_dir(),
+            repo,
+            remote_file,
+            local_file,
+            mmproj_remote,
+            entries,
+        );
+        let mut done = 0u64;
+        //projector first so install stays incomplete
+        if let Some((proj_remote, proj_local, proj_size)) = &plan.projector {
+            if !plan.dir.join(proj_local).exists() {
+                let fetched = self
+                    .fetch_into(FetchPiece {
+                        repo,
+                        remote: proj_remote,
+                        dir: &plan.dir,
+                        dest: proj_local,
+                        key: local_file,
+                        done,
+                        overall: plan.overall,
+                        is_model: false,
+                    })
+                    .await?;
+                done += if plan.overall > 0 { *proj_size } else { fetched };
+            } else if plan.overall > 0 {
+                done += *proj_size;
+            }
+        }
+        let last_idx = plan.paths.len() - 1;
+        for (idx, (path, size)) in plan.paths.iter().enumerate() {
+            let dest = if plan.sharded {
+                path.rsplit('/').next().unwrap_or(path)
+            } else {
+                local_file
+            };
+            let is_last = idx == last_idx;
+            //a restart keeps the finished shards
+            if !plan.dir.join(dest).exists() {
+                let fetched = self
+                    .fetch_into(FetchPiece {
+                        repo,
+                        remote: path,
+                        dir: &plan.dir,
+                        dest,
+                        key: local_file,
+                        done,
+                        overall: plan.overall,
+                        is_model: is_last,
+                    })
+                    .await?;
+                done += if plan.overall > 0 { *size } else { fetched };
+            } else {
+                if is_last {
+                    self.set_source(local_file, Some(repo))?;
+                }
+                if plan.overall > 0 {
+                    done += *size;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    //key tracks progress in downloads
+    async fn fetch_into(&self, piece: FetchPiece<'_>) -> Result<u64> {
+        let FetchPiece {
+            repo,
+            remote,
+            dir,
+            dest,
+            key,
+            done,
+            overall,
+            is_model,
+        } = piece;
         std::fs::create_dir_all(dir)?;
-        let file = remote.rsplit('/').next().unwrap_or(remote);
-        let part = dir.join(format!("{file}.part"));
-        let tracked = name.strip_prefix("mmproj-").unwrap_or(name);
+        let part = dir.join(format!("{dest}.part"));
         let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         let mut request = self.http.get(format!("{HF}/{repo}/resolve/main/{remote}"));
         if have > 0 {
@@ -1292,7 +1599,7 @@ impl Llama {
         let total = have + response.content_length().unwrap_or(0);
         //refused before any byte is written
         let needed = total.saturating_sub(have);
-        if let Some(room) = self.disk_room(Some(tracked)) {
+        if let Some(room) = self.disk_room(Some(key)) {
             ensure!(
                 needed <= room,
                 "not enough disk space on the hub, {:.1} GB needed",
@@ -1306,23 +1613,22 @@ impl Llama {
             .truncate(have == 0)
             .open(&part)
             .await?;
-        //one bar for all shards
-        let shown = if overall > 0 { overall } else { total };
+        let shown = overall.max(done + total);
         let mut received = have;
-        self.progress(tracked, done + received, shown);
+        self.progress(key, done + received, shown);
         while let Some(chunk) = response.chunk().await? {
             out.write_all(&chunk).await?;
             received += chunk.len() as u64;
-            self.progress(tracked, done + received, shown);
+            self.progress(key, done + received, shown);
         }
         out.flush().await?;
         drop(out);
         ensure!(total == 0 || received == total, "the download ended early");
-        if !file.starts_with("mmproj-") {
-            self.set_source(name, Some(repo))?;
+        if is_model {
+            self.set_source(key, Some(repo))?;
         }
-        std::fs::rename(&part, dir.join(file))?;
-        Ok(())
+        std::fs::rename(&part, dir.join(dest))?;
+        Ok(if total > 0 { total } else { received })
     }
 
     fn progress(&self, file: &str, received: u64, total: u64) {
@@ -1339,12 +1645,12 @@ impl Llama {
         {
             task.abort();
         }
-        let _ = std::fs::remove_file(self.models_dir().join(format!("{file}.part")));
+        let _ = remove_file_retry(&self.models_dir().join(format!("{file}.part")));
         //drop half downloaded folder
         let dir = self.models_dir().join(file.trim_end_matches(".gguf"));
         if dir.is_dir() && multimodal_size(&dir, file).is_none() && split_size(&dir, file).is_none()
         {
-            let _ = std::fs::remove_dir_all(dir);
+            let _ = remove_dir_all_retry(&dir);
         }
         Ok(())
     }
@@ -1355,14 +1661,127 @@ impl Llama {
         self.stop_server();
         let folder = self.models_dir().join(file.trim_end_matches(".gguf"));
         if folder.is_dir() {
-            std::fs::remove_dir_all(folder)
+            remove_dir_all_retry(&folder)
         } else {
-            std::fs::remove_file(self.models_dir().join(file))
+            remove_file_retry(&self.models_dir().join(file))
         }
         .with_context(|| format!("cannot delete {file}"))?;
         self.set_source(file, None)?;
         self.refresh();
         Ok(())
+    }
+}
+
+struct FetchPiece<'a> {
+    repo: &'a str,
+    remote: &'a str,
+    dir: &'a Path,
+    dest: &'a str,
+    key: &'a str,
+    done: u64,
+    overall: u64,
+    is_model: bool,
+}
+
+struct DownloadPlan {
+    dir: PathBuf,
+    sharded: bool,
+    projector: Option<(String, String, u64)>,
+    paths: Vec<(String, u64)>,
+    overall: u64,
+}
+
+fn plan_download(
+    models_dir: &Path,
+    repo: &str,
+    remote_file: &str,
+    local_file: &str,
+    mmproj_remote: Option<&str>,
+    entries: Vec<HfEntry>,
+) -> DownloadPlan {
+    let mut proj_remote = mmproj_remote
+        .map(str::to_string)
+        .or_else(|| companion(repo, local_file));
+    let mut proj_size = 0u64;
+    if let Some(ref target) = proj_remote
+        && let Some(entry) = entries
+            .iter()
+            .find(|e| e.kind == "file" && e.path == *target)
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|e| e.kind == "file" && e.path.rsplit('/').next() == Some(target.as_str()))
+            })
+    {
+        proj_remote = Some(entry.path.clone());
+        proj_size = entry.size;
+    }
+    let mut models = repo_models(entries);
+    let found = models
+        .iter()
+        .position(|m| m.paths.iter().any(|(p, _)| p == remote_file))
+        .or_else(|| models.iter().position(|m| m.name == local_file));
+    let paths = found.map_or_else(
+        || vec![(remote_file.to_string(), 0)],
+        |idx| models.swap_remove(idx).paths,
+    );
+    let sharded = paths.len() > 1;
+    let projector = proj_remote.map(|remote| (remote, format!("mmproj-{local_file}"), proj_size));
+    //router groups projector and shards
+    let dir = if sharded || projector.is_some() {
+        models_dir.join(local_file.trim_end_matches(".gguf"))
+    } else {
+        models_dir.to_path_buf()
+    };
+    let overall = proj_size + paths.iter().map(|(_, size)| *size).sum::<u64>();
+    DownloadPlan {
+        dir,
+        sharded,
+        projector,
+        paths,
+        overall,
+    }
+}
+
+fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && attempts < 10
+                    && e.kind() != std::io::ErrorKind::NotFound =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(50));
+                if !path.exists() {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn remove_dir_all_retry(path: &Path) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && attempts < 10
+                    && e.kind() != std::io::ErrorKind::NotFound =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(50));
+                if !path.exists() {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -1375,7 +1794,10 @@ fn companion(repo: &str, file: &str) -> Option<String> {
 
 //none unless both files exist
 fn multimodal_size(dir: &Path, file: &str) -> Option<u64> {
-    let model = std::fs::metadata(dir.join(file)).ok()?.len();
+    let model = std::fs::metadata(dir.join(file))
+        .ok()
+        .map(|m| m.len())
+        .or_else(|| split_size(dir, file))?;
     let projector = std::fs::read_dir(dir)
         .ok()?
         .flatten()
@@ -1472,11 +1894,16 @@ fn repo_models(entries: Vec<HfEntry>) -> Vec<RepoModel> {
     models
 }
 
-//one preset per multimodal model
-fn presets_ini(names: &[String]) -> String {
-    names
+//disable reasoning only on listed repos
+fn presets_ini(models: &[InstalledModel]) -> String {
+    models
         .iter()
-        .map(|name| format!("[{name}]\nreasoning = off\n"))
+        .filter(|m| {
+            m.repo
+                .as_deref()
+                .is_some_and(|repo| MULTIMODAL_REPOS.contains(&repo))
+        })
+        .map(|m| format!("[{}]\nreasoning = off\n", m.file.trim_end_matches(".gguf")))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1681,6 +2108,31 @@ fn check_file(file: &str) -> Result<()> {
     } else {
         Err(anyhow!("invalid model file {file}"))
     }
+}
+
+//safe relative hugging face gguf path
+fn check_remote_file(remote: &str) -> Result<String> {
+    ensure!(
+        !remote.is_empty() && !remote.starts_with('/') && !remote.contains('\\'),
+        "invalid model file {remote}"
+    );
+    let mut last = "";
+    for segment in remote.split('/') {
+        ensure!(
+            !segment.is_empty()
+                && !segment.starts_with('.')
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+            "invalid model file {remote}"
+        );
+        last = segment;
+    }
+    check_file(last)?;
+    //sharded downloads map to joined name
+    let local = shard_of(last).map_or_else(|| last.to_string(), |(joined, _, _)| joined);
+    check_file(&local)?;
+    Ok(local)
 }
 
 //admins manage the models from their devices
@@ -1900,15 +2352,138 @@ mod tests {
             Some("mmproj-LFM3-Audio-2B-Q4_K_M.gguf".into())
         );
         assert_eq!(companion("ggml-org/gemma-4-E2B-it-GGUF", "a.gguf"), None);
+        let model = |file: &str, repo: Option<&str>| InstalledModel {
+            file: file.into(),
+            size: 1,
+            repo: repo.map(Into::into),
+        };
         assert_eq!(
-            presets_ini(&["A".into(), "B".into()]),
-            "[A]
+            presets_ini(&[
+                model("LFM3-Audio-2B-Q4_K_M.gguf", Some("LiquidAI/LFM3-Audio-2B-GGUF")),
+                model("gemma-4-E2B-it-Q4_0.gguf", Some("ggml-org/gemma-4-E2B-it-GGUF")),
+                model("Qwen3.5-9B-Q4_K_M.gguf", Some("unsloth/Qwen3.5-9B-GGUF")),
+                model("custom-mm.gguf", None),
+                model("LFM3-Omni-2B-Q4_K_M.gguf", Some("LiquidAI/LFM3-Omni-2B-GGUF")),
+            ]),
+            "[LFM3-Audio-2B-Q4_K_M]
 reasoning = off
 
-[B]
+[LFM3-Omni-2B-Q4_K_M]
 reasoning = off
 "
         );
+    }
+
+    #[test]
+    fn remote_paths_validate_segments_and_basename() {
+        assert_eq!(check_remote_file("model.gguf").unwrap(), "model.gguf");
+        assert_eq!(
+            check_remote_file("Q4_K_M/model-Q4_K_M.gguf").unwrap(),
+            "model-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            check_remote_file("a/b/mmproj-F16.gguf").unwrap(),
+            "mmproj-F16.gguf"
+        );
+        assert_eq!(
+            check_remote_file("UD-Q4/model-00001-of-00002.gguf").unwrap(),
+            "model.gguf"
+        );
+        assert!(check_remote_file("-00001-of-00002.gguf").is_err());
+        assert!(check_remote_file("").is_err());
+        assert!(check_remote_file("/abs/model.gguf").is_err());
+        assert!(check_remote_file("dir\\model.gguf").is_err());
+        assert!(check_remote_file("../evil.gguf").is_err());
+        assert!(check_remote_file("dir/../evil.gguf").is_err());
+        assert!(check_remote_file("dir//model.gguf").is_err());
+        assert!(check_remote_file("dir/.hidden.gguf").is_err());
+        assert!(check_remote_file("dir/model.bin").is_err());
+    }
+
+    #[test]
+    fn download_plan_handles_nested_and_sharded_mmproj() {
+        let models_dir = Path::new("models");
+        let entry = |path: &str, size| HfEntry {
+            kind: "file".into(),
+            path: path.into(),
+            size,
+        };
+        let nested = plan_download(
+            models_dir,
+            "unsloth/gemma-4-E2B-it-GGUF",
+            "UD-Q4_K_XL/gemma-4-E2B-it-UD-Q4_K_XL.gguf",
+            "gemma-4-E2B-it-UD-Q4_K_XL.gguf",
+            Some("vision/mmproj-F16.gguf"),
+            vec![
+                entry("UD-Q4_K_XL/gemma-4-E2B-it-UD-Q4_K_XL.gguf", 2000),
+                entry("vision/mmproj-F16.gguf", 500),
+            ],
+        );
+        assert!(!nested.sharded);
+        assert_eq!(nested.dir, models_dir.join("gemma-4-E2B-it-UD-Q4_K_XL"));
+        assert_eq!(
+            nested.projector,
+            Some((
+                "vision/mmproj-F16.gguf".into(),
+                "mmproj-gemma-4-E2B-it-UD-Q4_K_XL.gguf".into(),
+                500
+            ))
+        );
+        assert_eq!(
+            nested.paths,
+            [("UD-Q4_K_XL/gemma-4-E2B-it-UD-Q4_K_XL.gguf".into(), 2000)]
+        );
+        assert_eq!(nested.overall, 2500);
+
+        let sharded = plan_download(
+            models_dir,
+            "unsloth/Qwen3.5-27B-GGUF",
+            "m-UD-Q4.gguf",
+            "m-UD-Q4.gguf",
+            Some("mmproj-BF16.gguf"),
+            vec![
+                entry("UD-Q4/m-UD-Q4-00001-of-00002.gguf", 1000),
+                entry("UD-Q4/m-UD-Q4-00002-of-00002.gguf", 800),
+                entry("mmproj-BF16.gguf", 400),
+            ],
+        );
+        assert!(sharded.sharded);
+        assert_eq!(sharded.dir, models_dir.join("m-UD-Q4"));
+        assert_eq!(
+            sharded.projector,
+            Some(("mmproj-BF16.gguf".into(), "mmproj-m-UD-Q4.gguf".into(), 400))
+        );
+        assert_eq!(sharded.paths.len(), 2);
+        assert_eq!(sharded.overall, 2200);
+
+        //keep nested path when lookup fails
+        let fallback = plan_download(
+            models_dir,
+            "a/b",
+            "Q4_K_M/m.gguf",
+            "m.gguf",
+            None,
+            Vec::new(),
+        );
+        assert_eq!(fallback.dir, models_dir);
+        assert_eq!(fallback.paths, [("Q4_K_M/m.gguf".into(), 0)]);
+    }
+
+    #[tokio::test]
+    async fn installed_reads_sharded_multimodal_folder() {
+        let dir = std::env::temp_dir().join(format!("sampler-hub-sharded-mm-{}", std::process::id()));
+        let folder = dir.join("llama").join("models").join("Qwen-VL-Q4");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Qwen-VL-Q4-00001-of-00002.gguf"), [0u8; 6]).unwrap();
+        std::fs::write(folder.join("Qwen-VL-Q4-00002-of-00002.gguf"), [0u8; 4]).unwrap();
+        std::fs::write(folder.join("mmproj-Qwen-VL-Q4.gguf"), [0u8; 5]).unwrap();
+        let llama = Llama::new(&dir, crate::secrets::http_client().unwrap());
+        let installed = llama.installed();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].file, "Qwen-VL-Q4.gguf");
+        assert_eq!(installed[0].size, 15);
+        assert_eq!(llama.multimodal_names(), ["Qwen-VL-Q4"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2078,6 +2653,331 @@ reasoning = off
         assert_eq!(disk_room(10 * gb, 3 * gb), 6 * gb);
         assert_eq!(disk_room(gb / 2, 0), 0);
         assert!(free_disk(&std::env::temp_dir()).is_some());
+    }
+
+    #[tokio::test]
+    async fn split_enablement_and_ctx_precedence() {
+        let dir = std::env::temp_dir().join(format!("sampler-hub-split-{}", std::process::id()));
+        let llama = Llama::new(&dir, crate::secrets::http_client().unwrap());
+        assert!(!llama.is_enabled());
+        assert_eq!(llama.effective_ctx_size(), DEFAULT_CTX_SIZE);
+        assert!(llama.total_memory().is_some());
+
+        llama.set_desktop_ctx_size(16384);
+        assert_eq!(llama.effective_ctx_size(), 16384);
+
+        //hub options keep desktop ctx intact
+        llama.set_options(ModelOptions {
+            ctx_size: 4096,
+            keep_alive: 120,
+            parallel: 2,
+        });
+        assert_eq!(llama.effective_ctx_size(), 16384);
+
+        llama.set_hub_enabled(true);
+        assert!(llama.is_enabled());
+        assert_eq!(llama.effective_ctx_size(), 4096);
+
+        //zero hub ctx falls back cleanly
+        llama.set_options(ModelOptions {
+            ctx_size: 0,
+            keep_alive: 120,
+            parallel: 2,
+        });
+        assert_eq!(llama.effective_ctx_size(), 16384);
+
+        llama.set_desktop_enabled(true);
+        llama.set_hub_enabled(false);
+        assert!(llama.is_enabled());
+        llama.set_desktop_ctx_size(0);
+        assert_eq!(llama.effective_ctx_size(), DEFAULT_CTX_SIZE);
+        llama.set_desktop_enabled(false);
+        assert!(!llama.is_enabled());
+
+        llama.set_enabled(true);
+        assert!(llama.is_enabled());
+        llama.set_hub_enabled(false);
+        assert!(!llama.is_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn configure_desktop_refreshes_only_when_effective_state_changes() {
+        let dir = std::env::temp_dir().join(format!("sampler-hub-cfg-{}", std::process::id()));
+        let models = dir.join("llama").join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("test.gguf"), [0u8; 8]).unwrap();
+
+        let llama = Llama::new(&dir, crate::secrets::http_client().unwrap());
+        llama.use_bundled(Bundled {
+            exe: dir.join("missing-llama-server"),
+            build: "b12000".into(),
+        });
+
+        //disabled stays idle
+        llama.configure_desktop(false, 8192);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(llama.inner.lock().unwrap().state, State::Idle);
+
+        //enabling refreshes against bundled binary
+        llama.configure_desktop(true, 8192);
+        for _ in 0..40 {
+            if llama.inner.lock().unwrap().state == State::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(llama.inner.lock().unwrap().state, State::Failed);
+
+        //unchanged desktop config skips refresh
+        llama.set_state(State::Idle, None);
+        llama.configure_desktop(true, 8192);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(llama.inner.lock().unwrap().state, State::Idle);
+
+        //overridden desktop ctx change skips refresh
+        llama.set_options(ModelOptions {
+            ctx_size: 4096,
+            keep_alive: 300,
+            parallel: 0,
+        });
+        llama.set_hub_enabled(true);
+        llama.set_state(State::Idle, None);
+        llama.configure_desktop(true, 32768);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(llama.inner.lock().unwrap().state, State::Idle);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_ready_reports_missing_models_and_failures() {
+        let dir = std::env::temp_dir().join(format!("sampler-hub-ready-{}", std::process::id()));
+        let llama = Llama::new(&dir, crate::secrets::http_client().unwrap());
+        let err = llama.ensure_ready().await.unwrap_err();
+        assert!(format!("{err:#}").contains("no models installed"));
+
+        let models = dir.join("llama").join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("test.gguf"), [0u8; 8]).unwrap();
+        llama.use_bundled(Bundled {
+            exe: dir.join("missing-llama-server"),
+            build: "b12000".into(),
+        });
+        let err = llama.ensure_ready().await.unwrap_err();
+        assert!(format!("{err:#}").contains("bundled llama-server"));
+        assert_eq!(llama.inner.lock().unwrap().state, State::Failed);
+
+        llama.attach(45678);
+        assert_eq!(
+            llama.ensure_ready().await.unwrap(),
+            "http://127.0.0.1:45678/v1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn desktop_download_tracks_nested_key_under_basename() {
+        let dir = std::env::temp_dir().join(format!("sampler-hub-dl-key-{}", std::process::id()));
+        let llama = Llama::new(&dir, crate::secrets::http_client().unwrap());
+        assert!(
+            llama
+                .download_for_desktop("a/b".into(), "../evil.gguf".into(), None)
+                .is_err()
+        );
+        llama
+            .download_for_desktop(
+                "a/b".into(),
+                "Q4_K_M/model.gguf".into(),
+                Some("vision/mmproj-F16.gguf".into()),
+            )
+            .unwrap();
+        let status = llama.status();
+        assert_eq!(status.downloads.len(), 1);
+        assert_eq!(status.downloads[0].file, "model.gguf");
+        assert_eq!(status.downloads[0].repo, "a/b");
+        llama.cancel("model.gguf").unwrap();
+        assert!(llama.status().downloads.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn compile_fake_server(dir: &Path) -> PathBuf {
+        let src = dir.join("fake_llama.rs");
+        let exe = dir.join(server_name());
+        std::fs::write(
+            &src,
+            r###"
+use std::io::{Read, Write};
+use std::net::TcpListener;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let port: u16 = args
+        .windows(2)
+        .find(|w| w[0] == "--port")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    for stream in listener.incoming().flatten() {
+        let mut stream = stream;
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"data":[{"id":"test.gguf"}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    }
+}
+"###,
+        )
+        .unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let status = std::process::Command::new(rustc)
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        exe
+    }
+
+    #[tokio::test]
+    async fn configure_desktop_followed_by_ensure_ready_preserves_server() {
+        let dir = std::env::temp_dir().join(format!("sampler-hub-race-{}", std::process::id()));
+        let models = dir.join("llama").join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("test.gguf"), [0u8; 8]).unwrap();
+        let exe = compile_fake_server(&dir);
+
+        let llama = Llama::new(&dir, crate::secrets::http_client().unwrap());
+        llama.use_bundled(Bundled {
+            exe,
+            build: "b13000".into(),
+        });
+
+        llama.configure_desktop(true, 4096);
+        let url = llama.ensure_ready().await.unwrap();
+        let pid = llama
+            .inner
+            .lock()
+            .unwrap()
+            .child
+            .as_ref()
+            .and_then(ServerProcess::id)
+            .unwrap();
+
+        //queued refresh keeps running server
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(llama.status().state, "running");
+        assert_eq!(llama.base_url().as_deref(), Some(url.as_str()));
+        assert_eq!(
+            llama
+                .inner
+                .lock()
+                .unwrap()
+                .child
+                .as_ref()
+                .and_then(ServerProcess::id),
+            Some(pid)
+        );
+
+        //new ctx triggers clean restart
+        llama.configure_desktop(true, 16384);
+        for _ in 0..50 {
+            let changed = llama
+                .inner
+                .lock()
+                .unwrap()
+                .child
+                .as_ref()
+                .and_then(ServerProcess::id)
+                .is_some_and(|next| next != pid);
+            if changed && llama.status().state == "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(llama.status().state, "running");
+        assert_ne!(llama.base_url().as_deref(), Some(url.as_str()));
+
+        llama.stop_server();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn desktop_download_normalizes_sharded_filename_to_match_installed() {
+        let dir =
+            std::env::temp_dir().join(format!("sampler-hub-shard-key-{}", std::process::id()));
+        let llama = Llama::new(&dir, crate::secrets::http_client().unwrap());
+        let remote = "UD-Q4/model-00001-of-00002.gguf";
+        llama
+            .download_for_desktop("a/b".into(), remote.into(), None)
+            .unwrap();
+        let status = llama.status();
+        assert_eq!(status.downloads.len(), 1);
+        assert_eq!(status.downloads[0].file, "model.gguf");
+        assert_eq!(status.downloads[0].repo, "a/b");
+        llama.cancel("model.gguf").unwrap();
+        assert!(llama.status().downloads.is_empty());
+
+        let local = check_remote_file(remote).unwrap();
+        assert_eq!(local, "model.gguf");
+        let entry = |path: &str, size| HfEntry {
+            kind: "file".into(),
+            path: path.into(),
+            size,
+        };
+        let plan = plan_download(
+            &llama.models_dir(),
+            "a/b",
+            remote,
+            &local,
+            None,
+            vec![
+                entry("UD-Q4/model-00001-of-00002.gguf", 6),
+                entry("UD-Q4/model-00002-of-00002.gguf", 4),
+            ],
+        );
+        assert!(plan.sharded);
+        assert_eq!(plan.dir, llama.models_dir().join("model"));
+        std::fs::create_dir_all(&plan.dir).unwrap();
+        for (path, size) in &plan.paths {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            std::fs::write(plan.dir.join(name), vec![0u8; *size as usize]).unwrap();
+        }
+        llama.set_source(&local, Some("a/b")).unwrap();
+        let installed = llama.installed();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].file, "model.gguf");
+        assert_eq!(installed[0].repo.as_deref(), Some("a/b"));
+        assert_eq!(installed[0].size, 10);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_plan_prefers_exact_remote_path_over_basename() {
+        let entry = |path: &str, size| HfEntry {
+            kind: "file".into(),
+            path: path.into(),
+            size,
+        };
+        let plan = plan_download(
+            Path::new("models"),
+            "a/b",
+            "v2/model.gguf",
+            "model.gguf",
+            None,
+            vec![entry("v1/model.gguf", 100), entry("v2/model.gguf", 200)],
+        );
+        assert_eq!(plan.paths, [("v2/model.gguf".into(), 200)]);
+        assert_eq!(plan.overall, 200);
     }
 }
 

@@ -65,7 +65,18 @@ pub async fn run_with_llama(
     shutdown: impl Future<Output = ()>,
     bundled: Option<Bundled>,
 ) -> Result<()> {
-    let running = start(data_dir, default_targets(), None, bundled).await?;
+    let running = start_with(data_dir, default_targets(), None, bundled, None).await?;
+    shutdown.await;
+    running.stop().await
+}
+
+//share one llama instance with desktop
+pub async fn run_with_shared_llama(
+    data_dir: &Path,
+    shutdown: impl Future<Output = ()>,
+    llama: Arc<Llama>,
+) -> Result<()> {
+    let running = start_with(data_dir, default_targets(), None, None, Some(llama)).await?;
     shutdown.await;
     running.stop().await
 }
@@ -78,7 +89,7 @@ pub async fn run_with_llama_port(
     targets: Vec<Target>,
     llama_port: Option<u16>,
 ) -> Result<()> {
-    let running = start(data_dir, targets, llama_port, None).await?;
+    let running = start_with(data_dir, targets, llama_port, None, None).await?;
     shutdown.await;
     running.stop().await
 }
@@ -96,21 +107,25 @@ struct Running {
 impl Running {
     async fn stop(self) -> Result<()> {
         info!("hub stopping");
-        self.llama.stop_server();
+        self.features.abort();
+        self.llama.set_hub_enabled(false);
+        if !self.llama.is_enabled() {
+            self.llama.stop_server();
+        }
         self.mcp.stop_all();
         self.lan.abort();
         self.updates.abort();
-        self.features.abort();
         self.router.shutdown().await?;
         Ok(())
     }
 }
 
-async fn start(
+async fn start_with(
     data_dir: &Path,
     targets: Vec<Target>,
     llama_port: Option<u16>,
     bundled: Option<Bundled>,
+    shared_llama: Option<Arc<Llama>>,
 ) -> Result<Running> {
     //held until the hub stops
     let lock = lock(data_dir)?;
@@ -153,7 +168,7 @@ async fn start(
     let http = http_client()?;
     let (sender, latest) = tokio::sync::watch::channel(None);
     let updates = tokio::spawn(update::watch_releases(http.clone(), sender));
-    let llama = Llama::new(data_dir, http.clone());
+    let llama = shared_llama.unwrap_or_else(|| Llama::new(data_dir, http.clone()));
     if let Some(port) = llama_port {
         llama.attach(port);
     }
@@ -307,7 +322,7 @@ async fn follow_features(
                 || last.model_options() != current.model_options()
                 || last.models_nightly != current.models_nightly
         }) {
-            llama.set_enabled(current.models);
+            llama.set_hub_enabled(current.models);
         }
         if last.is_some_and(|last| last.mcp_servers != current.mcp_servers) {
             mcp.set_enabled(current.mcp_servers);
