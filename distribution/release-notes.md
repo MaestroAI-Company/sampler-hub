@@ -1,15 +1,11 @@
-## More models in the catalog
+## Shared llama.cpp runtime with Opera Desktop
 
-The model catalog now grows beyond the hand picked list. Once an admin agrees in Opera, the hub adds popular chat models from Hugging Face (Qwen, Gemma, Llama, Mistral, DeepSeek and more), one Q4 file each, from trusted makers only. The list is kept for a day.
+When Sampler-Hub runs embedded inside Opera Desktop, both now share the same `llama-server` process and installed GGUF models instead of running separate copies. Turning off or stopping the embedded hub keeps desktop on-device chat running, and hub context settings take precedence when set.
 
-The hub never contacts Hugging Face for the catalog before an admin agrees. After that, it refreshes on its own when update checks are on, otherwise only when an admin opens the models page in Opera.
+Update Opera to use the integrated desktop `llama.cpp` provider with shared models.
 
-Update Opera to get the agreement prompt and the longer catalog.
+## Download and Windows cleanup fixes
 
-## Disk and memory checks
-
-The hub refuses a download before writing anything when the disk lacks room, and keeps 1 GB free. Opera shows the room left and warns when a model is larger than half of the hub memory.
-
-## Split models
-
-Models cut in several files (`-00001-of-00002.gguf`), even in sub folders, show up as one model with one progress bar. Finished parts are kept when a download restarts.
+- Fixed progress reporting and naming for nested Hugging Face paths, split models, and multimodal projectors (`mmproj`).
+- Scoped `reasoning = off` presets cleanly per model.
+- Added a Windows job object and retry cleanup so deleting or restarting a loaded model no longer fails with file-lock errors.
