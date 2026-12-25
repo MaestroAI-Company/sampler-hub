@@ -3,6 +3,13 @@ name = "sampler-hub-client"
 version = "0.19.0"
 edition = "2024"
 license = "MPL-2.0"
+description = "Client SDK for Sampler Hub with Rust, UniFFI (Kotlin, Swift, Python), and WASM bindings"
+repository = "https://github.com/MaestroAI-Company/sampler-hub"
+homepage = "https://maestroai.company"
+documentation = "https://maestroai.company/docs/developers/quickstart"
+readme = "../../README.md"
+keywords = ["sampler", "iroh", "p2p", "ai", "sdk"]
+categories = ["network-programming", "api-bindings"]
 
 [lib]
 #staticlib for the ios xcframework

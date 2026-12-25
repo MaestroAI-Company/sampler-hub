@@ -1,0 +1,35 @@
+{
+  "name": "@maestroai/sampler-client",
+  "version": "0.19.0",
+  "description": "Web/WASM client SDK for Sampler Hub",
+  "license": "MPL-2.0",
+  "type": "module",
+  "main": "./dist/sampler_hub_client.js",
+  "module": "./dist/sampler_hub_client.js",
+  "types": "./dist/sampler_hub_client.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/sampler_hub_client.d.ts",
+      "import": "./dist/sampler_hub_client.js"
+    },
+    "./authorize": {
+      "types": "./authorize.d.ts",
+      "import": "./authorize.js"
+    }
+  },
+  "files": [
+    "dist",
+    "authorize.js",
+    "authorize.d.ts",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MaestroAI-Company/sampler-hub.git",
+    "directory": "sdk/js"
+  },
+  "homepage": "https://maestroai.company"
+}

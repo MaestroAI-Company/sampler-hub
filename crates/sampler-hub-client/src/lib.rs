@@ -24,8 +24,8 @@ use sampler_hub_proto::invite::{self, INVITE_ALPN, InviteRequest, InviteResponse
 use sampler_hub_proto::{
     ADMIN_ALPN, AdminRequest, AdminResponse, ForwardHead, HUB_ALPN, HubRequest, HubResponse,
     LOGIN_ALPN, LOGS_ALPN, LoginRequest, LoginResponse, LogsRequest, LogsResponse, MODELS_ALPN,
-    ModelsRequest, ModelsResponse,
-    PAIR_ALPN, PROFILES_ALPN, PROVIDERS_ALPN, PairRejection, PairRequest, PairResponse, PairingLink,
+    ModelsRequest, ModelsResponse, PAIR_ALPN, PAIR_V2_ALPN, PROFILES_ALPN, PROVIDERS_ALPN,
+    PairRejection, PairRequest, PairResponse, PairV2Request, PairV2Response, PairingLink,
     ProfileInfo, ProfileRequest, ProfileResponse, ProfileRole, ProvidersRequest, ProvidersResponse,
     Record, SECRET_COLLECTIONS, SECRETS_ALPN, SYNC_ALPN, SecretsRequest, SecretsResponse,
     SyncRequest, SyncResponse, UNAUTHORIZED, auth_hash, decode_passkey_user_handle,
@@ -46,6 +46,8 @@ const LAN_BROWSE: Duration = Duration::from_secs(2);
 //codes are typed after the hub published them
 const CODE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+//time for the user to approve scopes
+const PAIR_APPROVAL_TIMEOUT: Duration = Duration::from_secs(180);
 //slowest relay upload still allowed to finish
 const MIN_UPLOAD_BYTES_PER_SEC: usize = 32 * 1024;
 
@@ -105,6 +107,32 @@ pub struct PairedHub {
     pub id: String,
     pub name: String,
     pub relays: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    derive(uniffi::Record)
+)]
+#[serde(rename_all = "camelCase")]
+pub struct PairResult {
+    pub hub: PairedHub,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    derive(uniffi::Record)
+)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPair {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub app_id: Option<String>,
+    pub scopes: Vec<String>,
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +295,8 @@ pub struct HubStatus {
     pub parallel: Option<u32>,
     //none on older hubs and empty for n0
     pub relays: Option<Vec<String>>,
+    //supported alpn strings, empty on older hubs
+    pub protocols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +314,8 @@ pub struct HubDevice {
     pub paired_by: Option<String>,
     pub last_seen: Option<u64>,
     pub profile: Option<String>,
+    pub app_id: Option<String>,
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1042,11 +1074,112 @@ impl HubClient {
                 relays: link.relays.iter().map(|url| url.to_string()).collect(),
             }),
             PairResponse::Rejected {
-                reason: PairRejection::Invalid,
+                reason: PairRejection::Invalid | PairRejection::Denied | PairRejection::InvalidScope,
             } => Err(HubError::PairingRejected),
             PairResponse::Rejected {
                 reason: PairRejection::Expired,
             } => Err(HubError::PairingExpired),
+        }
+    }
+
+    //pairing with requested scopes and user approval
+    pub async fn pair_v2(
+        &self,
+        link: String,
+        device_name: String,
+        kind: String,
+        machine: Option<String>,
+        app_id: Option<String>,
+        scopes: Vec<String>,
+        icon: Option<String>,
+    ) -> Result<PairResult, HubError> {
+        let link: PairingLink = link
+            .parse()
+            .map_err(|e| HubError::InvalidLink(format!("{e:#}")))?;
+        let conn = self
+            .connect(hub_addr(link.hub, &link.relays), PAIR_V2_ALPN)
+            .await?;
+        let (send, recv) = conn.open_bi().await.map_err(unreachable)?;
+        let mut stream = Stream {
+            conn: conn.clone(),
+            send,
+            recv,
+        };
+        let response: PairV2Response = stream
+            .request_within(
+                PAIR_APPROVAL_TIMEOUT,
+                &PairV2Request {
+                    secret: link.secret,
+                    name: device_name,
+                    kind,
+                    machine: machine.map(|raw| machine_tag(&link.hub, &raw)),
+                    app_id,
+                    scopes,
+                    icon,
+                },
+            )
+            .await?;
+        stream.finish();
+        conn.close(0u32.into(), b"done");
+        match response {
+            PairV2Response::Paired { hub_name, scopes } => Ok(PairResult {
+                hub: PairedHub {
+                    id: link.hub.to_string(),
+                    name: hub_name,
+                    relays: link.relays.iter().map(|url| url.to_string()).collect(),
+                },
+                scopes,
+            }),
+            PairV2Response::Rejected {
+                reason: PairRejection::Expired,
+            } => Err(HubError::PairingExpired),
+            PairV2Response::Rejected {
+                reason: PairRejection::InvalidScope,
+            } => Err(HubError::Internal("invalid scope or app_id".into())),
+            PairV2Response::Rejected {
+                reason: PairRejection::Invalid | PairRejection::Denied,
+            } => Err(HubError::PairingRejected),
+        }
+    }
+
+    //resolve code then pair with requested scopes
+    pub async fn pair_v2_with_code(
+        &self,
+        code: String,
+        device_name: String,
+        kind: String,
+        machine: Option<String>,
+        app_id: Option<String>,
+        scopes: Vec<String>,
+        icon: Option<String>,
+    ) -> Result<PairResult, HubError> {
+        let keys = derive_code(code).await?;
+        let conn = within(
+            CODE_CONNECT_TIMEOUT,
+            self.connect(EndpointAddr::new(keys.id()), INVITE_ALPN),
+        )
+        .await
+        .map_err(|_| HubError::PairingRejected)??;
+        let (send, recv) = conn.open_bi().await.map_err(unreachable)?;
+        let mut stream = Stream {
+            conn: conn.clone(),
+            send,
+            recv,
+        };
+        let me = self.secret_key.public();
+        let response = stream
+            .request(&InviteRequest {
+                proof: keys.proof(&me),
+            })
+            .await?;
+        stream.finish();
+        conn.close(0u32.into(), b"done");
+        match response {
+            InviteResponse::Link { link } => {
+                self.pair_v2(link, device_name, kind, machine, app_id, scopes, icon)
+                    .await
+            }
+            InviteResponse::Rejected => Err(HubError::PairingRejected),
         }
     }
 
@@ -1106,6 +1239,55 @@ impl HubClient {
         match response {
             AdminResponse::InviteUsed => Ok(true),
             AdminResponse::Waiting => Ok(false),
+            AdminResponse::Error { message } => Err(HubError::Internal(message)),
+            other => Err(HubError::Internal(format!("unexpected answer {other:?}"))),
+        }
+    }
+
+    //waits for a pending pair/2 approval request
+    pub async fn pair_watch(&self, hub: PairedHub) -> Result<Option<PendingPair>, HubError> {
+        let mut stream = self.stream(&hub, ADMIN_ALPN).await?;
+        let response = stream.request(&AdminRequest::PairWatch).await?;
+        stream.finish();
+        match response {
+            AdminResponse::PairPending { request } => Ok(Some(PendingPair {
+                id: request.id,
+                name: request.name,
+                kind: request.kind,
+                app_id: request.app_id,
+                scopes: request.scopes,
+                icon: request.icon,
+            })),
+            AdminResponse::Waiting => Ok(None),
+            AdminResponse::Error { message } => Err(HubError::Internal(message)),
+            other => Err(HubError::Internal(format!("unexpected answer {other:?}"))),
+        }
+    }
+
+    pub async fn pair_approve(
+        &self,
+        hub: PairedHub,
+        id: String,
+        scopes: Vec<String>,
+    ) -> Result<(), HubError> {
+        let mut stream = self.stream(&hub, ADMIN_ALPN).await?;
+        let response = stream
+            .request(&AdminRequest::PairApprove { id, scopes })
+            .await?;
+        stream.finish();
+        match response {
+            AdminResponse::PairResolved => Ok(()),
+            AdminResponse::Error { message } => Err(HubError::Internal(message)),
+            other => Err(HubError::Internal(format!("unexpected answer {other:?}"))),
+        }
+    }
+
+    pub async fn pair_deny(&self, hub: PairedHub, id: String) -> Result<(), HubError> {
+        let mut stream = self.stream(&hub, ADMIN_ALPN).await?;
+        let response = stream.request(&AdminRequest::PairDeny { id }).await?;
+        stream.finish();
+        match response {
+            AdminResponse::PairResolved => Ok(()),
             AdminResponse::Error { message } => Err(HubError::Internal(message)),
             other => Err(HubError::Internal(format!("unexpected answer {other:?}"))),
         }
@@ -1403,6 +1585,7 @@ impl HubClient {
                 usage,
                 model_options,
                 relays,
+                protocols,
             } => Ok(HubStatus {
                 name,
                 version,
@@ -1414,6 +1597,7 @@ impl HubClient {
                 keep_alive: model_options.map(|o| o.keep_alive),
                 parallel: model_options.map(|o| o.parallel),
                 relays,
+                protocols,
             }),
             other => Err(HubError::Internal(format!("unexpected answer {other:?}"))),
         }
@@ -1454,6 +1638,8 @@ impl HubClient {
                 paired_by: d.paired_by,
                 last_seen: d.last_seen,
                 profile: d.profile,
+                app_id: d.app_id,
+                icon: d.icon,
             })
             .collect())
     }
@@ -1991,6 +2177,14 @@ impl Stream {
         //big uploads get time while a silent hub fails fast
         let size = serde_json::to_vec(req).map_or(0, |bytes| bytes.len());
         let limit = REQUEST_TIMEOUT + Duration::from_secs((size / MIN_UPLOAD_BYTES_PER_SEC) as u64);
+        self.request_within(limit, req).await
+    }
+
+    async fn request_within<Req: Serialize, Resp: DeserializeOwned>(
+        &mut self,
+        limit: Duration,
+        req: &Req,
+    ) -> Result<Resp, HubError> {
         within(limit, request(&mut self.recv, &mut self.send, req))
             .await?
             .map_err(|e| {
@@ -2189,6 +2383,19 @@ pub fn passkey_public_key_from_attestation(
 pub fn profile_backup_key(key: String) -> Result<String, HubError> {
     let key = profile::decode_key(&key).map_err(internal)?;
     Ok(profile::encode_key(&profile::backup_key(&key)))
+}
+
+//derive app scoped key
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    uniffi::export
+)]
+pub fn derive_app_key(key: String, app_id: String) -> Result<String, HubError> {
+    if !sampler_hub_proto::valid_app_id(&app_id) {
+        return Err(HubError::Internal("invalid app_id".into()));
+    }
+    let key = profile::decode_key(&key).map_err(internal)?;
+    Ok(profile::encode_key(&profile::app_key(&key, &app_id)))
 }
 
 //apps draw pairing links without a qr library

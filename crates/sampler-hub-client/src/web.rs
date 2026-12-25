@@ -210,6 +210,63 @@ impl WebHubClient {
         promise(async move { inner.pair_with_code(code, device_name, kind, None).await })
     }
 
+    #[wasm_bindgen(js_name = pairV2)]
+    pub fn pair_v2(
+        &self,
+        link: String,
+        device_name: String,
+        kind: String,
+        app_id: Option<String>,
+        scopes: JsValue,
+        icon: Option<String>,
+    ) -> Result<Promise, JsValue> {
+        let inner = self.inner.clone();
+        let scopes = from_js::<Vec<String>>(scopes)?;
+        Ok(promise(async move {
+            inner
+                .pair_v2(link, device_name, kind, None, app_id, scopes, icon)
+                .await
+        }))
+    }
+
+    #[wasm_bindgen(js_name = pairV2WithCode)]
+    pub fn pair_v2_with_code(
+        &self,
+        code: String,
+        device_name: String,
+        kind: String,
+        app_id: Option<String>,
+        scopes: JsValue,
+        icon: Option<String>,
+    ) -> Result<Promise, JsValue> {
+        let inner = self.inner.clone();
+        let scopes = from_js::<Vec<String>>(scopes)?;
+        Ok(promise(async move {
+            inner
+                .pair_v2_with_code(code, device_name, kind, None, app_id, scopes, icon)
+                .await
+        }))
+    }
+
+    #[wasm_bindgen(js_name = pairWatch)]
+    pub fn pair_watch(&self, hub: JsValue) -> Result<Promise, JsValue> {
+        let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
+        Ok(promise(async move { inner.pair_watch(hub).await }))
+    }
+
+    #[wasm_bindgen(js_name = pairApprove)]
+    pub fn pair_approve(&self, hub: JsValue, id: String, scopes: JsValue) -> Result<Promise, JsValue> {
+        let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
+        let scopes = from_js::<Vec<String>>(scopes)?;
+        Ok(promise(async move { inner.pair_approve(hub, id, scopes).await }))
+    }
+
+    #[wasm_bindgen(js_name = pairDeny)]
+    pub fn pair_deny(&self, hub: JsValue, id: String) -> Result<Promise, JsValue> {
+        let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
+        Ok(promise(async move { inner.pair_deny(hub, id).await }))
+    }
+
     pub fn invite(&self, hub: JsValue) -> Result<Promise, JsValue> {
         let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
         Ok(promise(async move { inner.invite(hub).await }))
@@ -549,6 +606,11 @@ pub fn open_locked_key(lock: JsValue, password: String) -> Result<String, JsValu
 #[wasm_bindgen(js_name = profileBackupKey)]
 pub fn profile_backup_key(key: String) -> Result<String, JsValue> {
     crate::profile_backup_key(key).map_err(hub_error)
+}
+
+#[wasm_bindgen(js_name = deriveAppKey)]
+pub fn derive_app_key(key: String, app_id: String) -> Result<String, JsValue> {
+    crate::derive_app_key(key, app_id).map_err(hub_error)
 }
 
 #[wasm_bindgen]

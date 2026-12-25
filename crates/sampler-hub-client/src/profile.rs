@@ -308,6 +308,11 @@ pub fn backup_key(key: &Key) -> Key {
     subkey(key, b"opera-cloud-backup-1")
 }
 
+//isolated key scoped to one third party app
+pub fn app_key(key: &Key, app_id: &str) -> Key {
+    subkey(key, format!("opera-app-key-1\0{app_id}").as_bytes())
+}
+
 fn subkey(key: &Key, info: &[u8]) -> Key {
     let mut out = [0u8; 32];
     Hkdf::<Sha256>::new(None, key)
@@ -489,6 +494,10 @@ mod tests {
         assert_eq!(
             commitment("pub"),
             "59844e0623636fd23025353c1277049baecbf2c54bef334926e7a6fd07de7b3f"
+        );
+        assert_eq!(
+            B64.encode(app_key(&key, "com.example.notes")),
+            "ccOLASPG32VtR0PtFVIyDA5s5SbfB94Id+pd9Rbqwt4="
         );
     }
 

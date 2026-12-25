@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sampler-client"
+version = "0.19.0"
+description = "Python client SDK for Sampler Hub (UniFFI bindings)"
+readme = "README.md"
+license = { text = "MPL-2.0" }
+requires-python = ">=3.10"
+
+[project.urls]
+Homepage = "https://maestroai.company"
+Repository = "https://github.com/MaestroAI-Company/sampler-hub"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sampler_client = ["*.dll", "*.so", "*.dylib"]
