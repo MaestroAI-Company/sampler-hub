@@ -13,15 +13,15 @@ pip install -e .
 
 ## Usage
 
+- Reusable client and browser authorization helper: `from sampler_client import HubClient, authorize`
 - Minimal pairing example: [examples/quickstart.py](examples/quickstart.py)
-- Full Opera CLI test app (`pair/2`, `login`, `status`, `providers`, streaming `chat`, encrypted `note`/`notes` in `app:ai.maestro.opera-cli:notes`):
+- Full Opera CLI coding assistant (`auth`, `pair/2`, `login`, `status`, `providers`, tool-calling coding REPL with slash commands, encrypted `note`/`notes` in `app:ai.maestro.opera-cli:notes`):
 
 ```bash
+python examples/opera_cli.py auth
 python examples/opera_cli.py pair ABCD-EFGH
-python examples/opera_cli.py login
-python examples/opera_cli.py status
-python examples/opera_cli.py providers
-python examples/opera_cli.py chat "Bonjour"
+python examples/opera_cli.py
+python examples/opera_cli.py chat "Explain this repo"
 python examples/opera_cli.py note "Ma note E2E"
 python examples/opera_cli.py notes
 ```
