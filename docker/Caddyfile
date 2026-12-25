@@ -1,0 +1,7 @@
+{$RELAY_DOMAIN:relay.localhost} {
+	reverse_proxy iroh-relay:3340
+}
+
+{$OPERA_DOMAIN:opera.localhost} {
+	reverse_proxy opera-web:80
+}

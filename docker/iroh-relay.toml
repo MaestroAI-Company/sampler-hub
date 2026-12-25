@@ -1,0 +1,4 @@
+enable_relay = true
+http_bind_addr = "0.0.0.0:3340"
+enable_metrics = false
+access = "everyone"

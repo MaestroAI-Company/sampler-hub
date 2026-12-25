@@ -1,0 +1,51 @@
+services:
+  sampler-hub:
+    image: ${SAMPLER_HUB_IMAGE:-ghcr.io/maestroai-company/sampler-hub:latest}
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      SAMPLER_HUB_NO_UPDATE_CHECK: "${SAMPLER_HUB_NO_UPDATE_CHECK:-1}"
+    volumes:
+      - "${SAMPLER_HUB_DATA_DIR:-sampler_hub_data}:/data"
+
+  iroh-relay:
+    profiles: ["relay"]
+    image: n0computer/iroh-relay:v1.3.0
+    restart: unless-stopped
+    command: ["--config-path", "/etc/iroh-relay/config.toml"]
+    volumes:
+      - ./iroh-relay.toml:/etc/iroh-relay/config.toml:ro
+    expose:
+      - "3340"
+
+  opera-web:
+    profiles: ["web"]
+    image: ${OPERA_WEB_IMAGE:-ghcr.io/maestroai-company/opera-web:latest}
+    restart: unless-stopped
+    environment:
+      OPERA_GOOGLE_WEB_CLIENT_ID: "${OPERA_GOOGLE_WEB_CLIENT_ID:-}"
+      OPERA_SHARE_INSTANCE_URL: "${OPERA_SHARE_INSTANCE_URL:-}"
+      OPERA_ANDROID_ASSETLINKS_SHA256: "${OPERA_ANDROID_ASSETLINKS_SHA256:-}"
+    expose:
+      - "80"
+
+  caddy:
+    profiles: ["relay", "web"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      RELAY_DOMAIN: "${RELAY_DOMAIN:-relay.localhost}"
+      OPERA_DOMAIN: "${OPERA_DOMAIN:-opera.localhost}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  sampler_hub_data:
+  caddy_data:
+  caddy_config:

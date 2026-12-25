@@ -1957,14 +1957,16 @@ fn flavors() -> Vec<Flavor> {
 }
 
 fn has_vulkan_linux() -> bool {
-    [
-        "/usr/lib64/libvulkan.so.1",
-        "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
-        "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
-        "/usr/lib/libvulkan.so.1",
-    ]
-    .iter()
-    .any(|path| Path::new(path).exists())
+    //skip vulkan without a drm device
+    Path::new("/dev/dri").exists()
+        && [
+            "/usr/lib64/libvulkan.so.1",
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/libvulkan.so.1",
+        ]
+        .iter()
+        .any(|path| Path::new(path).exists())
 }
 
 pub(crate) fn extract(name: &str, bytes: &[u8], into: &Path) -> Result<()> {
