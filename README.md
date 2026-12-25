@@ -174,4 +174,5 @@ Sampler Hub only contacts GitHub (update checks and llama.cpp downloads), Huggin
 
 ## License
 
-[GNU AGPL v3](LICENSE)
+- `sampler-hub` and `uniffi-bindgen`: [GNU AGPL v3](LICENSE)
+- `sampler-hub-proto` and `sampler-hub-client`: [MPL 2.0](crates/sampler-hub-client/LICENSE), so other apps can use the client library
