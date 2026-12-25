@@ -1,3 +1,5 @@
+mod attestation;
+pub use attestation::PasskeyPublicKey;
 mod mcp;
 pub use mcp::*;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -1721,22 +1723,34 @@ impl HubClient {
     async fn stream(&self, hub: &PairedHub, alpn: &'static [u8]) -> Result<Stream, HubError> {
         let key = (hub.id.clone(), alpn);
         for _ in 0..2 {
-            let conn = {
-                let mut connections = self.connections.lock().await;
-                match connections.get(&key) {
-                    Some(conn) if conn.close_reason().is_none() => conn.clone(),
-                    _ => {
-                        let conn = match self.connect(self.with_lan(paired_addr(hub)?), alpn).await
-                        {
-                            Ok(conn) => conn,
-                            //offline networks still reach a hub nearby
-                            Err(HubError::Unreachable(_)) if self.found_on_lan(&hub.id).await => {
-                                self.connect(self.with_lan(paired_addr(hub)?), alpn).await?
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        connections.insert(key.clone(), conn.clone());
-                        conn
+            let cached = {
+                let connections = self.connections.lock().await;
+                connections
+                    .get(&key)
+                    .filter(|conn| conn.close_reason().is_none())
+                    .cloned()
+            };
+            let conn = match cached {
+                Some(conn) => conn,
+                None => {
+                    let fresh = match self.connect(self.with_lan(paired_addr(hub)?), alpn).await {
+                        Ok(conn) => conn,
+                        //offline networks still reach a hub nearby
+                        Err(HubError::Unreachable(_)) if self.found_on_lan(&hub.id).await => {
+                            self.connect(self.with_lan(paired_addr(hub)?), alpn).await?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let mut connections = self.connections.lock().await;
+                    match connections.get(&key) {
+                        Some(existing) if existing.close_reason().is_none() => {
+                            fresh.close(0u32.into(), b"duplicate");
+                            existing.clone()
+                        }
+                        _ => {
+                            connections.insert(key.clone(), fresh.clone());
+                            fresh
+                        }
                     }
                 }
             };
@@ -2154,6 +2168,17 @@ pub fn open_locked_key(lock: ProfileLock, password: String) -> Result<String, Hu
     };
     let key = profile::unlock(&derived, &locked).map_err(internal)?;
     Ok(profile::encode_key(&key))
+}
+
+//extracts spki key from webauthn attestation
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    uniffi::export
+)]
+pub fn passkey_public_key_from_attestation(
+    attestation_object: String,
+) -> Result<PasskeyPublicKey, HubError> {
+    attestation::public_key_from_attestation(&attestation_object).map_err(internal)
 }
 
 //seals the cloud backup of a profile
