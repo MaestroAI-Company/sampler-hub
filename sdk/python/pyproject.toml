@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sampler-client"
-version = "0.19.0"
+version = "0.20.0"
 description = "Python client SDK for Sampler Hub (UniFFI bindings)"
 readme = "README.md"
 license = { text = "MPL-2.0" }
