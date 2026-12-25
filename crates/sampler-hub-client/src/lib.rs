@@ -1293,6 +1293,36 @@ impl HubClient {
         }
     }
 
+    //add client directly without code
+    pub async fn authorize_device(
+        &self,
+        hub: PairedHub,
+        id: String,
+        name: String,
+        kind: String,
+        app_id: Option<String>,
+        scopes: Vec<String>,
+        icon: Option<String>,
+    ) -> Result<Vec<String>, HubError> {
+        let mut stream = self.stream(&hub, ADMIN_ALPN).await?;
+        let response = stream
+            .request(&AdminRequest::AuthorizeDevice {
+                id,
+                name,
+                kind,
+                app_id,
+                scopes,
+                icon,
+            })
+            .await?;
+        stream.finish();
+        match response {
+            AdminResponse::DeviceAuthorized { scopes } => Ok(scopes),
+            AdminResponse::Error { message } => Err(HubError::Internal(message)),
+            other => Err(HubError::Internal(format!("unexpected answer {other:?}"))),
+        }
+    }
+
     //any device renames itself, admins rename others
     pub async fn rename_device(
         &self,

@@ -113,8 +113,15 @@ pub fn origin_matches_rp(origin: &str, rp_id: &str) -> bool {
         return false;
     }
     match host_port.split_once(':') {
-        Some((host, port)) => host == rp_id && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
-        None => host_port == rp_id,
+        Some((host, port)) => {
+            let host_ok = host == rp_id
+                || (rp_id != "localhost" && host.ends_with(&format!(".{rp_id}")));
+            host_ok && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => {
+            host_port == rp_id
+                || (rp_id != "localhost" && host_port.ends_with(&format!(".{rp_id}")))
+        }
     }
 }
 
@@ -526,5 +533,13 @@ mod tests {
         let taken = state.take_challenge("peer-1").unwrap();
         assert_eq!(URL_SAFE_NO_PAD.encode(taken), issued);
         assert!(state.take_challenge("peer-1").is_none());
+    }
+
+    #[test]
+    fn origin_matches_rp_allows_https_subdomains() {
+        assert!(origin_matches_rp("https://beta.chat.maestroai.company", "chat.maestroai.company"));
+        assert!(origin_matches_rp("https://chat.maestroai.company", "chat.maestroai.company"));
+        assert!(!origin_matches_rp("https://evilchat.maestroai.company", "chat.maestroai.company"));
+        assert!(!origin_matches_rp("http://beta.chat.maestroai.company", "chat.maestroai.company"));
     }
 }

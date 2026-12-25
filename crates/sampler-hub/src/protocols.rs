@@ -801,230 +801,6 @@ impl Protocol for Admin {
                         }
                     }
                 }
-            };
-            write_frame(&mut writer, &response).await?;
-        }
-        Ok(())
-    }
-}
-
-impl Session {
-    //admins see all devices
-    fn is_admin(&self, peer: &Peer) -> Result<bool> {
-        Ok(match &peer.profile {
-            Some(profile) => self
-                .store
-                .profile(profile)?
-                .is_some_and(|p| p.role == ProfileRole::Admin),
-            None => false,
-        })
-    }
-
-    fn visible_devices(&self, peer: &Peer) -> Result<Vec<Device>> {
-        let devices = self.store.devices()?;
-        let admin = self.is_admin(peer)?;
-        Ok(devices
-            .into_iter()
-            .filter(|device| {
-                admin
-                    || device.id == peer.id
-                    || (peer.profile.is_some() && device.profile == peer.profile)
-            })
-            .collect())
-    }
-}
-
-#[derive(Clone)]
-pub struct Admin {
-    pub store: Arc<Store>,
-    pub db: Arc<Db>,
-    pub mcp: Arc<crate::mcp::Mcp>,
-    pub data_dir: std::path::PathBuf,
-    //the open invite of each admin
-    pub invites: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<bool>>>>>,
-    pub pending_pairs: Arc<PendingPairs>,
-    pub settings: Arc<crate::settings::Settings>,
-    pub name: Arc<crate::name::HubName>,
-    pub http: reqwest::Client,
-    pub latest: tokio::sync::watch::Receiver<Option<String>>,
-}
-
-impl std::fmt::Debug for Admin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Admin")
-    }
-}
-
-impl Protocol for Admin {
-    const ACCESS: Access = Access::Scope(SCOPE_ADMIN);
-
-    async fn serve<R, W>(&self, peer: Peer, mut reader: R, mut writer: W) -> Result<()>
-    where
-        R: AsyncRead + Unpin + Send,
-        W: AsyncWrite + Unpin + Send,
-    {
-        while let Some(request) = read_frame(&mut reader).await? {
-            let response = match request {
-                AdminRequest::Invite => match crate::invite::open(&self.data_dir).await {
-                    Ok(invite) => {
-                        info!("{} opened a pairing code", peer.short());
-                        let (used, watching) = tokio::sync::watch::channel(None);
-                        let done = invite.done;
-                        tokio::spawn(async move {
-                            let _ = used.send(Some(done.await.unwrap_or(false)));
-                        });
-                        self.invites.lock().unwrap().insert(peer.id.clone(), watching);
-                        AdminResponse::Invite {
-                            code: invite.code,
-                            link: invite.link.to_string(),
-                        }
-                    }
-                    Err(e) => AdminResponse::Error {
-                        message: format!("{e:#}"),
-                    },
-                },
-                AdminRequest::InviteWatch => {
-                    let watching = self.invites.lock().unwrap().get(&peer.id).cloned();
-                    match watching {
-                        None => AdminResponse::Error {
-                            message: "no invite in progress".into(),
-                        },
-                        Some(mut watching) => {
-                            let wait = watching.wait_for(|used| used.is_some());
-                            match tokio::time::timeout(Duration::from_secs(15), wait).await {
-                                Err(_) => AdminResponse::Waiting,
-                                Ok(Ok(used)) if *used == Some(true) => AdminResponse::InviteUsed,
-                                _ => AdminResponse::Error {
-                                    message: "the pairing code expired".into(),
-                                },
-                            }
-                        }
-                    }
-                }
-                AdminRequest::Settings => AdminResponse::Settings {
-                    settings: self.settings.get(),
-                },
-                AdminRequest::Update => match self.update().await {
-                    Ok(version) => {
-                        info!("{} asked for sampler hub {version}", peer.short());
-                        write_frame(&mut writer, &AdminResponse::Updating { version }).await?;
-                        restart_soon();
-                        return Ok(());
-                    }
-                    Err(e) => AdminResponse::Error {
-                        message: format!("{e:#}"),
-                    },
-                },
-                AdminRequest::CheckUpdate => match crate::update::newer_release(&self.http).await {
-                    Ok(version) => AdminResponse::UpdateChecked { version },
-                    Err(e) => AdminResponse::Error {
-                        message: format!("{e:#}"),
-                    },
-                },
-                AdminRequest::RenameDevice { id, name } => match clean_device_name(&name) {
-                    Some(name) if self.store.rename_device(&id, &name)? => {
-                        info!("{} renamed a device to {name}", peer.short());
-                        AdminResponse::Devices {
-                            devices: self.store.devices()?,
-                        }
-                    }
-                    Some(_) => AdminResponse::Error {
-                        message: "no such device".into(),
-                    },
-                    None => AdminResponse::Error {
-                        message: "a device needs a name".into(),
-                    },
-                },
-                AdminRequest::RenameHub { name } => {
-                    let name = self.name.set(&name)?;
-                    info!("{} renamed the hub to {name}", peer.short());
-                    AdminResponse::HubRenamed { name }
-                }
-                AdminRequest::RemoveDevice { id } => {
-                    if self.store.remove_device(&id)? {
-                        info!(
-                            "{} removed device {}",
-                            peer.short(),
-                            &id[..id.len().min(10)]
-                        );
-                    }
-                    AdminResponse::Devices {
-                        devices: self.store.devices()?,
-                    }
-                }
-                AdminRequest::RemoveProfile { id } => match self.remove_profile(&id).await {
-                    Ok(profiles) => {
-                        info!(
-                            "{} removed profile {}",
-                            peer.short(),
-                            &id[..id.len().min(10)]
-                        );
-                        AdminResponse::Profiles { profiles }
-                    }
-                    Err(e) => AdminResponse::Error {
-                        message: format!("{e:#}"),
-                    },
-                },
-                AdminRequest::SetRole { id, role } => match self.set_role(&id, role) {
-                    Ok(profiles) => AdminResponse::Profiles { profiles },
-                    Err(e) => AdminResponse::Error {
-                        message: format!("{e:#}"),
-                    },
-                },
-                AdminRequest::McpServers => AdminResponse::McpServers {
-                    servers: self.mcp.overview(),
-                },
-                AdminRequest::ManageMcp { id, action } => {
-                    match self.manage_mcp(peer.profile()?, &id, action).await {
-                        Ok(()) => {
-                            info!("{} {action:?} mcp server {id}", peer.short());
-                            AdminResponse::McpServers {
-                                servers: self.mcp.overview(),
-                            }
-                        }
-                        Err(e) => AdminResponse::Error {
-                            message: format!("{e:#}"),
-                        },
-                    }
-                }
-                AdminRequest::SetSettings { settings } => match self.settings.set(settings) {
-                    Ok(()) => {
-                        info!("{} changed the hub settings", peer.short());
-                        AdminResponse::Settings { settings }
-                    }
-                    Err(e) => AdminResponse::Error {
-                        message: format!("{e:#}"),
-                    },
-                },
-                AdminRequest::PairWatch => {
-                    match self.pending_pairs.wait_next(Duration::from_secs(15)).await {
-                        Some(request) => AdminResponse::PairPending { request },
-                        None => AdminResponse::Waiting,
-                    }
-                }
-                AdminRequest::PairApprove { id, scopes } => {
-                    let approval = PairApproval {
-                        scopes,
-                        profile: peer.profile.clone(),
-                        approved_by: Some(peer.id.clone()),
-                    };
-                    if self.pending_pairs.resolve(&id, Some(approval)) {
-                        AdminResponse::PairResolved
-                    } else {
-                        AdminResponse::Error {
-                            message: "no pending pairing request".into(),
-                        }
-                    }
-                }
-                AdminRequest::PairDeny { id } => {
-                    if self.pending_pairs.resolve(&id, None) {
-                        AdminResponse::PairResolved
-                    } else {
-                        AdminResponse::Error {
-                            message: "no pending pairing request".into(),
-                        }
-                    }
-                }
                 AdminRequest::AuthorizeDevice {
                     id,
                     name,
@@ -1081,6 +857,59 @@ impl Admin {
         ensure_admin(&profiles)?;
         self.store.set_role(id, role)?;
         self.store.profiles()
+    }
+
+    fn authorize_device(
+        &self,
+        admin: &Peer,
+        id: String,
+        name: String,
+        kind: String,
+        app_id: Option<String>,
+        scopes: Vec<String>,
+        icon: Option<String>,
+    ) -> Result<Vec<String>> {
+        let id = id.trim();
+        let _: iroh::EndpointId = id.parse().map_err(|_| anyhow!("invalid device id"))?;
+        let name = clean_device_name(&name).ok_or_else(|| anyhow!("a device needs a name"))?;
+        let kind: String = {
+            let trimmed = kind.trim();
+            if trimmed.is_empty() {
+                KIND_CLIENT.into()
+            } else {
+                trimmed.chars().take(MAX_DEVICE_NAME).collect()
+            }
+        };
+        let granted = filter_requested_scopes(&kind, &scopes);
+        let app_id = app_id.filter(|s| !s.is_empty());
+        if granted.iter().any(|s| s == SCOPE_APP)
+            && !app_id.as_deref().is_some_and(valid_app_id)
+        {
+            anyhow::bail!("invalid app_id for app scope");
+        }
+        let icon = icon.filter(|s| valid_app_icon(s));
+        let device = Device {
+            id: id.to_string(),
+            name: name.clone(),
+            kind,
+            scopes: granted.clone(),
+            paired_at: unix_now(),
+            paired_by: Some(admin.id.clone()),
+            last_seen: Some(unix_now()),
+            machine: None,
+            profile: admin.profile.clone(),
+            app_id,
+            icon,
+            custom_scopes: true,
+        };
+        self.store.add_device(device)?;
+        info!(
+            "{} authorized {name} ({}) scopes={}",
+            admin.short(),
+            &id[..id.len().min(10)],
+            granted.join(",")
+        );
+        Ok(granted)
     }
 
     async fn update(&self) -> Result<String> {
@@ -1372,4 +1201,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn authorize_device_filters_admin_and_binds_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "sampler-hub-authdev-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(Store::new(&dir));
+        let owner = store.create_profile("owner").unwrap();
+        let db = Arc::new(Db::open(&dir).unwrap());
+        let http = crate::secrets::http_client().unwrap();
+        let admin = Admin {
+            store: store.clone(),
+            db: db.clone(),
+            mcp: crate::mcp::Mcp::new(&dir, http.clone(), db, store.clone()),
+            data_dir: dir.clone(),
+            invites: Default::default(),
+            pending_pairs: Arc::new(PendingPairs::new(dir.clone())),
+            settings: Arc::new(crate::settings::Settings::load(&dir).unwrap()),
+            name: Arc::new(crate::name::HubName::load(&dir, Some("test".into()))),
+            http,
+            latest: tokio::sync::watch::channel(None).1,
+        };
+        let peer = Peer {
+            id: "admin-1".into(),
+            profile: Some(owner.id.clone()),
+            scopes: default_scopes(KIND_PHONE),
+            app_id: None,
+        };
+        let dev_id = iroh::SecretKey::generate().public().to_string();
+        assert!(
+            admin
+                .authorize_device(
+                    &peer,
+                    dev_id.clone(),
+                    "Bad App".into(),
+                    KIND_CLIENT.into(),
+                    Some("bad/id".into()),
+                    vec!["app".into()],
+                    None,
+                )
+                .is_err()
+        );
+        let valid_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let granted = admin
+            .authorize_device(
+                &peer,
+                dev_id.clone(),
+                "Opera CLI".into(),
+                KIND_CLIENT.into(),
+                Some("ai.maestro.opera-cli".into()),
+                vec!["providers".into(), "app".into(), "admin".into()],
+                Some(valid_png.into()),
+            )
+            .unwrap();
+        assert_eq!(granted, vec!["providers", "app"]);
+        let saved = store.device(&dev_id).unwrap().unwrap();
+        assert_eq!(saved.profile.as_deref(), Some(owner.id.as_str()));
+        assert_eq!(saved.paired_by.as_deref(), Some("admin-1"));
+        assert_eq!(saved.icon.as_deref(), Some(valid_png));
+        assert!(saved.custom_scopes);
+
+        //invalid icons are stripped to none
+        let dev_id_2 = iroh::SecretKey::generate().public().to_string();
+        admin
+            .authorize_device(
+                &peer,
+                dev_id_2.clone(),
+                "Bad Icon App".into(),
+                KIND_CLIENT.into(),
+                Some("com.example.badicon".into()),
+                vec!["app".into()],
+                Some("https://example.com/icon.png".into()),
+            )
+            .unwrap();
+        assert_eq!(store.device(&dev_id_2).unwrap().unwrap().icon, None);
+
+        let dev_id_3 = iroh::SecretKey::generate().public().to_string();
+        admin
+            .authorize_device(
+                &peer,
+                dev_id_3.clone(),
+                "Svg Icon App".into(),
+                KIND_CLIENT.into(),
+                Some("com.example.svgicon".into()),
+                vec!["app".into()],
+                Some("data:image/svg+xml;base64,PHN2Zy8+".into()),
+            )
+            .unwrap();
+        assert_eq!(store.device(&dev_id_3).unwrap().unwrap().icon, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

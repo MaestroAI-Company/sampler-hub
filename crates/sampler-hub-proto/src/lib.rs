@@ -296,6 +296,17 @@ pub enum AdminRequest {
     PairWatch,
     PairApprove { id: String, scopes: Vec<String> },
     PairDeny { id: String },
+    //authorize a third-party client directly without a code
+    AuthorizeDevice {
+        id: String,
+        name: String,
+        kind: String,
+        #[serde(default)]
+        app_id: Option<String>,
+        scopes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+    },
 }
 
 //cpu share of the machine, memory in bytes
@@ -387,6 +398,7 @@ pub enum AdminResponse {
     McpServers { servers: Vec<McpServerSummary> },
     PairPending { request: PendingPairInfo },
     PairResolved,
+    DeviceAuthorized { scopes: Vec<String> },
     Error { message: String },
 }
 

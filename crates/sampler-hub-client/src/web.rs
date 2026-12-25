@@ -267,6 +267,26 @@ impl WebHubClient {
         Ok(promise(async move { inner.pair_deny(hub, id).await }))
     }
 
+    #[wasm_bindgen(js_name = authorizeDevice)]
+    pub fn authorize_device(
+        &self,
+        hub: JsValue,
+        id: String,
+        name: String,
+        kind: String,
+        app_id: Option<String>,
+        scopes: JsValue,
+        icon: Option<String>,
+    ) -> Result<Promise, JsValue> {
+        let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
+        let scopes = from_js::<Vec<String>>(scopes)?;
+        Ok(promise(async move {
+            inner
+                .authorize_device(hub, id, name, kind, app_id, scopes, icon)
+                .await
+        }))
+    }
+
     pub fn invite(&self, hub: JsValue) -> Result<Promise, JsValue> {
         let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
         Ok(promise(async move { inner.invite(hub).await }))
