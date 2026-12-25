@@ -202,6 +202,52 @@ impl Db {
         Ok((records, cursor, more))
     }
 
+    //total sealed bytes stored for one app
+    pub fn app_storage_bytes(&self, profile: &str, app_id: &str) -> Result<u64> {
+        let exact = format!("app:{app_id}");
+        let prefix = format!("app:{app_id}:");
+        let prefix_len = prefix.len() as i64;
+        let bytes: i64 = self.conn.lock().unwrap().query_row(
+            "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM records
+             WHERE profile = ?1 AND (collection = ?2 OR SUBSTR(collection, 1, ?3) = ?4)",
+            params![profile, exact, prefix_len, prefix],
+            |row| row.get(0),
+        )?;
+        Ok(bytes.max(0) as u64)
+    }
+
+    //sealed bytes currently stored for matching ids
+    pub fn existing_payload_bytes(
+        &self,
+        profile: &str,
+        collection: &str,
+        ids: &[&str],
+    ) -> Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let mut total = 0u64;
+        for chunk in ids.chunks(500) {
+            let placeholders: Vec<String> =
+                (0..chunk.len()).map(|i| format!("?{}", i + 3)).collect();
+            let sql = format!(
+                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM records
+                 WHERE profile = ?1 AND collection = ?2 AND id IN ({})",
+                placeholders.join(",")
+            );
+            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + chunk.len());
+            params.push(&profile);
+            params.push(&collection);
+            for id in chunk {
+                params.push(id);
+            }
+            let bytes: i64 = conn.query_row(&sql, params.as_slice(), |row| row.get(0))?;
+            total = total.saturating_add(bytes.max(0) as u64);
+        }
+        Ok(total)
+    }
+
     //newest seq of a profile
     pub fn latest(&self, profile: &str) -> Result<u64> {
         Ok(self.conn.lock().unwrap().query_row(
@@ -593,5 +639,27 @@ mod tests {
         assert!(!db.remove_passkey("bob", "cred-1").unwrap());
         db.remove_profile("alice").unwrap();
         assert!(db.passkey("cred-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn app_storage_bytes_avoids_like_wildcards_and_measures_existing_ids() {
+        let db = temp_db();
+        db.push("p", "app:a_b", "d", &[record("r1", 1, "hello")])
+            .unwrap();
+        db.push("p", "app:a_b:items", "d", &[record("r2", 1, "world!")])
+            .unwrap();
+        db.push("p", "app:axb:x", "d", &[record("r3", 1, "other-app-data")])
+            .unwrap();
+
+        let exact = db
+            .existing_payload_bytes("p", "app:a_b", &["r1", "missing"])
+            .unwrap();
+        let sub = db
+            .existing_payload_bytes("p", "app:a_b:items", &["r2"])
+            .unwrap();
+        assert!(exact > 0);
+        assert!(sub > 0);
+        assert_eq!(db.existing_payload_bytes("p", "app:a_b", &[]).unwrap(), 0);
+        assert_eq!(db.app_storage_bytes("p", "a_b").unwrap(), exact + sub);
     }
 }

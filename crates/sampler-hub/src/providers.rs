@@ -4,8 +4,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use sampler_hub_proto::{
-    ForwardHead, ProviderInfo, ProvidersRequest, ProvidersResponse, SCOPE_PROVIDERS, read_frame,
-    write_frame,
+    ForwardHead, ProviderInfo, ProvidersRequest, ProvidersResponse, SCOPE_MCP_USE, SCOPE_PROVIDERS,
+    read_frame, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
@@ -95,7 +95,7 @@ impl std::fmt::Debug for Providers {
 }
 
 impl Protocol for Providers {
-    const ACCESS: Access = Access::Scope(SCOPE_PROVIDERS);
+    const ACCESS: Access = Access::AnyScope(&[SCOPE_PROVIDERS, SCOPE_MCP_USE]);
 
     async fn serve<R, W>(&self, peer: Peer, mut reader: R, mut writer: W) -> Result<()>
     where
@@ -107,7 +107,7 @@ impl Protocol for Providers {
         };
         match request {
             ProvidersRequest::List => {
-                let providers = self.detect(peer.profile()?).await;
+                let providers = self.detect(&peer, peer.profile()?).await;
                 write_frame(&mut writer, &ProvidersResponse::Providers { providers }).await
             }
             ProvidersRequest::Forward { head } => {
@@ -127,9 +127,15 @@ impl Protocol for Providers {
 }
 
 impl Providers {
-    async fn detect(&self, profile: &str) -> Vec<ProviderInfo> {
-        //each profile reaches its own servers
-        let mut found = self.mcp.providers(profile);
+    async fn detect(&self, peer: &Peer, profile: &str) -> Vec<ProviderInfo> {
+        let mut found = if peer.has_scope(SCOPE_MCP_USE) {
+            self.mcp.providers(profile)
+        } else {
+            Vec::new()
+        };
+        if !peer.has_scope(SCOPE_PROVIDERS) {
+            return found;
+        }
         let settings = self.settings.get();
         //listed while starting or failed too
         if settings.models && !self.llama.installed().is_empty() {
@@ -176,11 +182,13 @@ impl Providers {
         W: AsyncWrite + Unpin + Send,
     {
         if let Some(id) = head.provider.strip_prefix(crate::mcp::PROVIDER_PREFIX) {
+            ensure!(peer.has_scope(SCOPE_MCP_USE), "missing mcp_use scope");
             return self
                 .mcp
                 .forward(peer.profile()?, id, &head, reader, writer)
                 .await;
         }
+        ensure!(peer.has_scope(SCOPE_PROVIDERS), "missing providers scope");
         let base = if head.provider == crate::llama::PROVIDER_ID {
             ensure!(self.settings.get().models, "this hub does not share its models");
             self.llama

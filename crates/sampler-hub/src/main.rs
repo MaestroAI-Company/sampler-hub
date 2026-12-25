@@ -124,16 +124,43 @@ fn main() -> Result<()> {
                     "scan the QR code or type the code in Opera within {} minutes, the hub must be running",
                     store::PAIRING_TTL.as_secs() / 60
                 );
-                //the code is answered from here
-                tokio::select! {
-                    used = invite.done => {
-                        if used.unwrap_or(false) {
-                            println!("code used, the device finishes pairing");
-                        } else {
-                            println!("the code expired");
+                //poll pair v2 prompts too
+                let mut seen = std::collections::HashSet::new();
+                let mut done = invite.done;
+                let mut poll = tokio::time::interval(std::time::Duration::from_millis(250));
+                loop {
+                    tokio::select! {
+                        used = &mut done => {
+                            if used.unwrap_or(false) {
+                                println!("code used, waiting for approval or completion...");
+                                //wait briefly for pair v2 approval
+                                let grace = tokio::time::sleep(std::time::Duration::from_secs(120));
+                                tokio::pin!(grace);
+                                loop {
+                                    tokio::select! {
+                                        _ = &mut grace => {
+                                            println!("done");
+                                            break;
+                                        }
+                                        _ = poll.tick() => {
+                                            handle_pending_pairs(&data_dir, &mut seen);
+                                            if !seen.is_empty() && sampler_hub::protocols::read_pending_pairs_file(&data_dir).is_empty() {
+                                                break;
+                                            }
+                                        }
+                                        _ = shutdown_signal() => break,
+                                    }
+                                }
+                            } else {
+                                println!("the code expired");
+                            }
+                            break;
                         }
+                        _ = poll.tick() => {
+                            handle_pending_pairs(&data_dir, &mut seen);
+                        }
+                        _ = shutdown_signal() => break,
                     }
-                    _ = shutdown_signal() => {}
                 }
                 Ok(())
             })
@@ -348,4 +375,66 @@ fn rename(data_dir: &Path, name: Option<String>, reset: bool) -> Result<()> {
         println!("devices see it within a minute");
     }
     Ok(())
+}
+
+fn handle_pending_pairs(data_dir: &Path, seen: &mut std::collections::HashSet<String>) {
+    use std::io::Write;
+    let pending = sampler_hub::protocols::read_pending_pairs_file(data_dir);
+    for req in pending {
+        if !seen.insert(req.id.clone()) {
+            continue;
+        }
+        println!();
+        println!("pairing request: {} ({})", req.name, req.kind);
+        if let Some(app_id) = &req.app_id {
+            println!("app id: {app_id}");
+        }
+        println!("requested scopes: {}", req.scopes.join(", "));
+        print!("approve? [y/N or comma-separated scopes]: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            continue;
+        }
+        let input = line.trim();
+        let scopes = if input.eq_ignore_ascii_case("y") || input.eq_ignore_ascii_case("yes") {
+            Some(req.scopes.clone())
+        } else if input.is_empty() || input.eq_ignore_ascii_case("n") || input.eq_ignore_ascii_case("no") {
+            None
+        } else {
+            let chosen: Vec<String> = input
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && req.scopes.iter().any(|r| r == s))
+                .map(String::from)
+                .collect();
+            if chosen.is_empty() { None } else { Some(chosen) }
+        };
+        let profiles = Store::new(data_dir).profiles().unwrap_or_default();
+        let target_profile = scopes.as_ref().and_then(|_| {
+            profiles
+                .iter()
+                .find(|p| p.role == ProfileRole::Admin)
+                .or_else(|| profiles.first())
+        });
+        let profile = target_profile.map(|p| p.id.clone());
+        let label = if let Some(ref s) = scopes {
+            let profile_name = target_profile.map(|p| p.name.as_str()).unwrap_or("none");
+            format!("approved ({}) profile={profile_name}", s.join(", "))
+        } else {
+            "denied".into()
+        };
+        if let Err(e) = sampler_hub::protocols::write_pair_decision_file(
+            data_dir,
+            sampler_hub::protocols::PairDecision {
+                id: req.id,
+                scopes,
+                profile,
+            },
+        ) {
+            eprintln!("failed to write pairing decision: {e:#}");
+        } else {
+            println!("{label}");
+        }
+    }
 }

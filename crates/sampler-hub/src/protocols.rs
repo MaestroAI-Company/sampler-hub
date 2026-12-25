@@ -1,6 +1,6 @@
 //transport agnostic hub protocols
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::time::Duration;
 use std::sync::Arc;
@@ -8,17 +8,24 @@ use std::sync::Arc;
 use anyhow::Result;
 use anyhow::anyhow;
 use sampler_hub_proto::{
-    AdminRequest, AdminResponse, HubRequest, HubResponse, McpAction, PairRequest, PairResponse,
-    ProfileInfo, ProfileRole, SCOPE_ADMIN, clean_device_name, read_frame, write_frame,
+    ALL_ALPNS, AdminRequest, AdminResponse, HubRequest, HubResponse, KIND_CLIENT, McpAction,
+    PairRejection, PairRequest, PairResponse, PairV2Request, PairV2Response, PendingPairInfo,
+    ProfileInfo, ProfileRole, SCOPE_ADMIN, SCOPE_APP, clean_device_name, read_frame, valid_app_id,
+    valid_app_icon, write_frame,
 };
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{Notify, oneshot};
 use tracing::{info, warn};
 
 use crate::db::Db;
 use crate::profiles::Links;
-use crate::store::{Device, Store, default_scopes, unix_now};
+use crate::store::{Device, PAIRING_TTL, Store, allowed_scopes_for_kind, default_scopes, unix_now};
 
 const MAX_DEVICE_NAME: usize = 64;
+const MAX_PENDING_PAIRS: usize = 8;
+const PENDING_PAIRS_FILE: &str = "pending_pairs.json";
+const PAIR_DECISIONS_FILE: &str = "pair_decisions.json";
 
 //proven by the transport
 #[derive(Debug, Clone)]
@@ -26,11 +33,17 @@ pub struct Peer {
     pub id: String,
     //read again for every stream
     pub profile: Option<String>,
+    pub scopes: Vec<String>,
+    pub app_id: Option<String>,
 }
 
 impl Peer {
     fn short(&self) -> &str {
         &self.id[..self.id.len().min(10)]
+    }
+
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
     }
 
     //scoped protocols only admit bound devices
@@ -47,6 +60,7 @@ pub enum Access {
     Public,
     Paired,
     Scope(&'static str),
+    AnyScope(&'static [&'static str]),
 }
 
 pub trait Protocol: Clone + Send + Sync + 'static {
@@ -79,10 +93,24 @@ pub fn still_allowed(store: &Store, id: &str, access: Access) -> Result<Option<P
             device.scopes.iter().any(|s| s == scope)
                 && profile.is_some_and(|p| scope != SCOPE_ADMIN || p.role == ProfileRole::Admin)
         }
+        (Access::AnyScope(scopes), Some(device)) => {
+            let profile = match &device.profile {
+                Some(profile) => store.profile(profile)?,
+                None => None,
+            };
+            let matched = scopes.iter().any(|scope| {
+                device.scopes.iter().any(|s| s == scope)
+                    && (*scope != SCOPE_ADMIN
+                        || profile.as_ref().is_some_and(|p| p.role == ProfileRole::Admin))
+            });
+            matched && profile.is_some()
+        }
     };
     Ok(allowed.then(|| Peer {
         id: id.to_string(),
-        profile: device.and_then(|device| device.profile),
+        profile: device.as_ref().and_then(|d| d.profile.clone()),
+        scopes: device.as_ref().map(|d| d.scopes.clone()).unwrap_or_default(),
+        app_id: device.and_then(|d| d.app_id),
     }))
 }
 
@@ -149,6 +177,9 @@ impl Protocol for Pair {
                 .machine
                 .filter(|tag| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit())),
             profile: None,
+            app_id: None,
+            icon: None,
+            custom_scopes: false,
         };
         let label = format!("{} ({})", device.name, peer.short());
         let name = device.name.clone();
@@ -168,6 +199,318 @@ impl Protocol for Pair {
             Err(reason) => {
                 warn!("refused pairing from {label}: {reason:?}");
                 PairResponse::Rejected { reason }
+            }
+        };
+        write_frame(&mut writer, &response).await
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PairApproval {
+    pub scopes: Vec<String>,
+    pub profile: Option<String>,
+    pub approved_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairDecision {
+    pub id: String,
+    //none denies the request
+    pub scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+struct PendingPairEntry {
+    info: PendingPairInfo,
+    answer: oneshot::Sender<Option<PairApproval>>,
+}
+
+//shared between admin protocol and cli approval
+pub struct PendingPairs {
+    data_dir: std::path::PathBuf,
+    entries: std::sync::Mutex<VecDeque<PendingPairEntry>>,
+    changed: Notify,
+}
+
+impl std::fmt::Debug for PendingPairs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingPairs")
+    }
+}
+
+impl PendingPairs {
+    pub fn new(data_dir: std::path::PathBuf) -> Self {
+        Self {
+            data_dir,
+            entries: Default::default(),
+            changed: Notify::new(),
+        }
+    }
+
+    pub fn first_pending(&self) -> Option<PendingPairInfo> {
+        self.entries
+            .lock()
+            .unwrap()
+            .front()
+            .map(|e| e.info.clone())
+    }
+
+    pub async fn wait_next(&self, timeout: Duration) -> Option<PendingPairInfo> {
+        if let Some(info) = self.first_pending() {
+            return Some(info);
+        }
+        let notified = self.changed.notified();
+        let _ = tokio::time::timeout(timeout, notified).await;
+        self.first_pending()
+    }
+
+    pub fn resolve(&self, id: &str, approval: Option<PairApproval>) -> bool {
+        let entry = {
+            let mut entries = self.entries.lock().unwrap();
+            entries
+                .iter()
+                .position(|e| e.info.id == id)
+                .and_then(|pos| entries.remove(pos))
+        };
+        self.flush_file();
+        match entry {
+            Some(entry) => {
+                let _ = entry.answer.send(approval);
+                self.changed.notify_waiters();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn insert(&self, info: PendingPairInfo) -> Option<oneshot::Receiver<Option<PairApproval>>> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut entries = self.entries.lock().unwrap();
+            entries.retain(|e| e.info.id != info.id);
+            if entries.len() >= MAX_PENDING_PAIRS {
+                return None;
+            }
+            entries.push_back(PendingPairEntry { info, answer: tx });
+        }
+        self.flush_file();
+        self.changed.notify_waiters();
+        Some(rx)
+    }
+
+    fn remove_silent(&self, id: &str) {
+        self.entries.lock().unwrap().retain(|e| e.info.id != id);
+        self.flush_file();
+        self.changed.notify_waiters();
+    }
+
+    fn flush_file(&self) {
+        let list: Vec<PendingPairInfo> = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.info.clone())
+            .collect();
+        let path = self.data_dir.join(PENDING_PAIRS_FILE);
+        if list.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&list) {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    //reads decision written by sampler-hub pair cli
+    fn take_cli_decision(&self, id: &str) -> Option<Option<PairApproval>> {
+        let path = self.data_dir.join(PAIR_DECISIONS_FILE);
+        let bytes = std::fs::read(&path).ok()?;
+        let mut decisions: Vec<PairDecision> = serde_json::from_slice(&bytes).ok()?;
+        let pos = decisions.iter().position(|d| d.id == id)?;
+        let decision = decisions.remove(pos);
+        if decisions.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else if let Ok(data) = serde_json::to_vec_pretty(&decisions) {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, data).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+        Some(decision.scopes.map(|scopes| PairApproval {
+            scopes,
+            profile: decision.profile,
+            approved_by: None,
+        }))
+    }
+}
+
+pub fn read_pending_pairs_file(data_dir: &std::path::Path) -> Vec<PendingPairInfo> {
+    let path = data_dir.join(PENDING_PAIRS_FILE);
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_pair_decision_file(data_dir: &std::path::Path, decision: PairDecision) -> Result<()> {
+    let path = data_dir.join(PAIR_DECISIONS_FILE);
+    let mut decisions: Vec<PairDecision> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    decisions.retain(|d| d.id != decision.id);
+    decisions.push(decision);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&decisions)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+//keeps requested scopes inside the kind ceiling
+fn filter_requested_scopes(kind: &str, requested: &[String]) -> Vec<String> {
+    let allowed = allowed_scopes_for_kind(kind);
+    let mut out = Vec::new();
+    for scope in requested {
+        if allowed.contains(&scope.as_str()) && !out.contains(scope) {
+            out.push(scope.clone());
+        }
+    }
+    out
+}
+
+//pairing with explicit requested scopes and approval
+#[derive(Debug, Clone)]
+pub struct PairV2 {
+    pub store: Arc<Store>,
+    pub name: Arc<crate::name::HubName>,
+    pub links: Arc<Links>,
+    pub pending: Arc<PendingPairs>,
+}
+
+impl Protocol for PairV2 {
+    const ACCESS: Access = Access::Public;
+
+    async fn serve<R, W>(&self, peer: Peer, mut reader: R, mut writer: W) -> Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        let Some(request) = read_frame::<_, PairV2Request>(&mut reader).await? else {
+            return Ok(());
+        };
+        if let Err(reason) = self.store.validate_pairing_secret(&request.secret)? {
+            return write_frame(&mut writer, &PairV2Response::Rejected { reason }).await;
+        }
+        let kind: String = {
+            let trimmed = request.kind.trim();
+            if trimmed.is_empty() {
+                KIND_CLIENT.into()
+            } else {
+                trimmed.chars().take(MAX_DEVICE_NAME).collect()
+            }
+        };
+        let requested = filter_requested_scopes(&kind, &request.scopes);
+        let app_id = request.app_id.filter(|s| !s.is_empty());
+        if requested.iter().any(|s| s == SCOPE_APP)
+            && !app_id.as_deref().is_some_and(valid_app_id)
+        {
+            return write_frame(
+                &mut writer,
+                &PairV2Response::Rejected {
+                    reason: PairRejection::InvalidScope,
+                },
+            )
+            .await;
+        }
+        let device_name: String = request.name.chars().take(MAX_DEVICE_NAME).collect();
+        let icon = request.icon.filter(|s| valid_app_icon(s));
+        let req_id = peer.id.clone();
+        let info = PendingPairInfo {
+            id: req_id.clone(),
+            name: device_name.clone(),
+            kind: kind.clone(),
+            app_id: app_id.clone(),
+            scopes: requested.clone(),
+            icon: icon.clone(),
+        };
+        let Some(mut rx) = self.pending.insert(info) else {
+            return write_frame(
+                &mut writer,
+                &PairV2Response::Rejected {
+                    reason: PairRejection::Denied,
+                },
+            )
+            .await;
+        };
+        let deadline = tokio::time::Instant::now() + PAIRING_TTL;
+        let decision = loop {
+            if let Some(cli) = self.pending.take_cli_decision(&req_id) {
+                self.pending.remove_silent(&req_id);
+                break Some(cli);
+            }
+            tokio::select! {
+                res = &mut rx => break res.ok(),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        self.pending.remove_silent(&req_id);
+                        break None;
+                    }
+                }
+            }
+        };
+        let response = match decision {
+            None => PairV2Response::Rejected {
+                reason: PairRejection::Expired,
+            },
+            Some(None) => PairV2Response::Rejected {
+                reason: PairRejection::Denied,
+            },
+            Some(Some(approval)) => {
+                //approver can only narrow requested scopes
+                let granted: Vec<String> = requested
+                    .into_iter()
+                    .filter(|s| approval.scopes.contains(s))
+                    .collect();
+                let device = Device {
+                    id: peer.id.clone(),
+                    name: device_name.clone(),
+                    kind,
+                    scopes: granted.clone(),
+                    paired_at: unix_now(),
+                    paired_by: approval.approved_by,
+                    last_seen: Some(unix_now()),
+                    machine: request
+                        .machine
+                        .filter(|tag| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit())),
+                    profile: approval.profile,
+                    app_id,
+                    icon,
+                    custom_scopes: true,
+                };
+                let label = format!("{} ({})", device.name, peer.short());
+                match self.store.finish_pairing(&request.secret, device)? {
+                    Ok(link) => {
+                        if let Some(link) = link
+                            && let Some(approver) = self.links.attach(&link, &peer.id, &device_name)
+                        {
+                            self.store.set_paired_by(&peer.id, &approver)?;
+                        }
+                        info!("paired v2 {label} scopes={}", granted.join(","));
+                        PairV2Response::Paired {
+                            hub_name: self.name.get(),
+                            scopes: granted,
+                        }
+                    }
+                    Err(reason) => {
+                        warn!("refused pair v2 from {label}: {reason:?}");
+                        PairV2Response::Rejected { reason }
+                    }
+                }
             }
         };
         write_frame(&mut writer, &response).await
@@ -213,6 +556,7 @@ impl Protocol for Session {
                         usage,
                         model_options: Some(self.settings.get().model_options()),
                         relays: Some(self.relays.to_vec()),
+                        protocols: ALL_ALPNS.iter().map(|s| (*s).to_string()).collect(),
                     }
                 }
                 HubRequest::Devices => HubResponse::Devices {
@@ -274,6 +618,7 @@ pub struct Admin {
     pub data_dir: std::path::PathBuf,
     //the open invite of each admin
     pub invites: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<bool>>>>>,
+    pub pending_pairs: Arc<PendingPairs>,
     pub settings: Arc<crate::settings::Settings>,
     pub name: Arc<crate::name::HubName>,
     pub http: reqwest::Client,
@@ -427,6 +772,272 @@ impl Protocol for Admin {
                         message: format!("{e:#}"),
                     },
                 },
+                AdminRequest::PairWatch => {
+                    match self.pending_pairs.wait_next(Duration::from_secs(15)).await {
+                        Some(request) => AdminResponse::PairPending { request },
+                        None => AdminResponse::Waiting,
+                    }
+                }
+                AdminRequest::PairApprove { id, scopes } => {
+                    let approval = PairApproval {
+                        scopes,
+                        profile: peer.profile.clone(),
+                        approved_by: Some(peer.id.clone()),
+                    };
+                    if self.pending_pairs.resolve(&id, Some(approval)) {
+                        AdminResponse::PairResolved
+                    } else {
+                        AdminResponse::Error {
+                            message: "no pending pairing request".into(),
+                        }
+                    }
+                }
+                AdminRequest::PairDeny { id } => {
+                    if self.pending_pairs.resolve(&id, None) {
+                        AdminResponse::PairResolved
+                    } else {
+                        AdminResponse::Error {
+                            message: "no pending pairing request".into(),
+                        }
+                    }
+                }
+            };
+            write_frame(&mut writer, &response).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Session {
+    //admins see all devices
+    fn is_admin(&self, peer: &Peer) -> Result<bool> {
+        Ok(match &peer.profile {
+            Some(profile) => self
+                .store
+                .profile(profile)?
+                .is_some_and(|p| p.role == ProfileRole::Admin),
+            None => false,
+        })
+    }
+
+    fn visible_devices(&self, peer: &Peer) -> Result<Vec<Device>> {
+        let devices = self.store.devices()?;
+        let admin = self.is_admin(peer)?;
+        Ok(devices
+            .into_iter()
+            .filter(|device| {
+                admin
+                    || device.id == peer.id
+                    || (peer.profile.is_some() && device.profile == peer.profile)
+            })
+            .collect())
+    }
+}
+
+#[derive(Clone)]
+pub struct Admin {
+    pub store: Arc<Store>,
+    pub db: Arc<Db>,
+    pub mcp: Arc<crate::mcp::Mcp>,
+    pub data_dir: std::path::PathBuf,
+    //the open invite of each admin
+    pub invites: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<bool>>>>>,
+    pub pending_pairs: Arc<PendingPairs>,
+    pub settings: Arc<crate::settings::Settings>,
+    pub name: Arc<crate::name::HubName>,
+    pub http: reqwest::Client,
+    pub latest: tokio::sync::watch::Receiver<Option<String>>,
+}
+
+impl std::fmt::Debug for Admin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Admin")
+    }
+}
+
+impl Protocol for Admin {
+    const ACCESS: Access = Access::Scope(SCOPE_ADMIN);
+
+    async fn serve<R, W>(&self, peer: Peer, mut reader: R, mut writer: W) -> Result<()>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        while let Some(request) = read_frame(&mut reader).await? {
+            let response = match request {
+                AdminRequest::Invite => match crate::invite::open(&self.data_dir).await {
+                    Ok(invite) => {
+                        info!("{} opened a pairing code", peer.short());
+                        let (used, watching) = tokio::sync::watch::channel(None);
+                        let done = invite.done;
+                        tokio::spawn(async move {
+                            let _ = used.send(Some(done.await.unwrap_or(false)));
+                        });
+                        self.invites.lock().unwrap().insert(peer.id.clone(), watching);
+                        AdminResponse::Invite {
+                            code: invite.code,
+                            link: invite.link.to_string(),
+                        }
+                    }
+                    Err(e) => AdminResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                },
+                AdminRequest::InviteWatch => {
+                    let watching = self.invites.lock().unwrap().get(&peer.id).cloned();
+                    match watching {
+                        None => AdminResponse::Error {
+                            message: "no invite in progress".into(),
+                        },
+                        Some(mut watching) => {
+                            let wait = watching.wait_for(|used| used.is_some());
+                            match tokio::time::timeout(Duration::from_secs(15), wait).await {
+                                Err(_) => AdminResponse::Waiting,
+                                Ok(Ok(used)) if *used == Some(true) => AdminResponse::InviteUsed,
+                                _ => AdminResponse::Error {
+                                    message: "the pairing code expired".into(),
+                                },
+                            }
+                        }
+                    }
+                }
+                AdminRequest::Settings => AdminResponse::Settings {
+                    settings: self.settings.get(),
+                },
+                AdminRequest::Update => match self.update().await {
+                    Ok(version) => {
+                        info!("{} asked for sampler hub {version}", peer.short());
+                        write_frame(&mut writer, &AdminResponse::Updating { version }).await?;
+                        restart_soon();
+                        return Ok(());
+                    }
+                    Err(e) => AdminResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                },
+                AdminRequest::CheckUpdate => match crate::update::newer_release(&self.http).await {
+                    Ok(version) => AdminResponse::UpdateChecked { version },
+                    Err(e) => AdminResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                },
+                AdminRequest::RenameDevice { id, name } => match clean_device_name(&name) {
+                    Some(name) if self.store.rename_device(&id, &name)? => {
+                        info!("{} renamed a device to {name}", peer.short());
+                        AdminResponse::Devices {
+                            devices: self.store.devices()?,
+                        }
+                    }
+                    Some(_) => AdminResponse::Error {
+                        message: "no such device".into(),
+                    },
+                    None => AdminResponse::Error {
+                        message: "a device needs a name".into(),
+                    },
+                },
+                AdminRequest::RenameHub { name } => {
+                    let name = self.name.set(&name)?;
+                    info!("{} renamed the hub to {name}", peer.short());
+                    AdminResponse::HubRenamed { name }
+                }
+                AdminRequest::RemoveDevice { id } => {
+                    if self.store.remove_device(&id)? {
+                        info!(
+                            "{} removed device {}",
+                            peer.short(),
+                            &id[..id.len().min(10)]
+                        );
+                    }
+                    AdminResponse::Devices {
+                        devices: self.store.devices()?,
+                    }
+                }
+                AdminRequest::RemoveProfile { id } => match self.remove_profile(&id).await {
+                    Ok(profiles) => {
+                        info!(
+                            "{} removed profile {}",
+                            peer.short(),
+                            &id[..id.len().min(10)]
+                        );
+                        AdminResponse::Profiles { profiles }
+                    }
+                    Err(e) => AdminResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                },
+                AdminRequest::SetRole { id, role } => match self.set_role(&id, role) {
+                    Ok(profiles) => AdminResponse::Profiles { profiles },
+                    Err(e) => AdminResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                },
+                AdminRequest::McpServers => AdminResponse::McpServers {
+                    servers: self.mcp.overview(),
+                },
+                AdminRequest::ManageMcp { id, action } => {
+                    match self.manage_mcp(peer.profile()?, &id, action).await {
+                        Ok(()) => {
+                            info!("{} {action:?} mcp server {id}", peer.short());
+                            AdminResponse::McpServers {
+                                servers: self.mcp.overview(),
+                            }
+                        }
+                        Err(e) => AdminResponse::Error {
+                            message: format!("{e:#}"),
+                        },
+                    }
+                }
+                AdminRequest::SetSettings { settings } => match self.settings.set(settings) {
+                    Ok(()) => {
+                        info!("{} changed the hub settings", peer.short());
+                        AdminResponse::Settings { settings }
+                    }
+                    Err(e) => AdminResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                },
+                AdminRequest::PairWatch => {
+                    match self.pending_pairs.wait_next(Duration::from_secs(15)).await {
+                        Some(request) => AdminResponse::PairPending { request },
+                        None => AdminResponse::Waiting,
+                    }
+                }
+                AdminRequest::PairApprove { id, scopes } => {
+                    let approval = PairApproval {
+                        scopes,
+                        profile: peer.profile.clone(),
+                        approved_by: Some(peer.id.clone()),
+                    };
+                    if self.pending_pairs.resolve(&id, Some(approval)) {
+                        AdminResponse::PairResolved
+                    } else {
+                        AdminResponse::Error {
+                            message: "no pending pairing request".into(),
+                        }
+                    }
+                }
+                AdminRequest::PairDeny { id } => {
+                    if self.pending_pairs.resolve(&id, None) {
+                        AdminResponse::PairResolved
+                    } else {
+                        AdminResponse::Error {
+                            message: "no pending pairing request".into(),
+                        }
+                    }
+                }
+                AdminRequest::AuthorizeDevice {
+                    id,
+                    name,
+                    kind,
+                    app_id,
+                    scopes,
+                    icon,
+                } => match self.authorize_device(&peer, id, name, kind, app_id, scopes, icon) {
+                    Ok(granted) => AdminResponse::DeviceAuthorized { scopes: granted },
+                    Err(e) => AdminResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                },
             };
             write_frame(&mut writer, &response).await?;
         }
@@ -531,6 +1142,9 @@ mod tests {
             last_seen: None,
             machine: None,
             profile: None,
+            app_id: None,
+            icon: None,
+            custom_scopes: false,
         };
         store.finish_pairing(&secret, device).unwrap().unwrap();
     }
@@ -648,4 +1262,114 @@ mod tests {
         assert_eq!(ids("b"), ["b"]);
         assert_eq!(ids("c"), ["c"]);
     }
+
+    #[test]
+    fn filter_scopes_blocks_admin_for_clients() {
+        let filtered = filter_requested_scopes(
+            KIND_CLIENT,
+            &[
+                "providers".into(),
+                "admin".into(),
+                "app".into(),
+                "providers".into(),
+            ],
+        );
+        assert_eq!(filtered, vec!["providers", "app"]);
+    }
+
+    #[tokio::test]
+    async fn pair_v2_narrows_or_denies_scopes() {
+        let dir = std::env::temp_dir().join(format!(
+            "sampler-hub-pairv2-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(Store::new(&dir));
+        let secret = store.start_pairing().unwrap();
+        let name = Arc::new(crate::name::HubName::load(&dir, Some("test".into())));
+        let pending = Arc::new(PendingPairs::new(dir.clone()));
+        let pair = PairV2 {
+            store: store.clone(),
+            name,
+            links: Arc::new(Links::default()),
+            pending: pending.clone(),
+        };
+        let req = PairV2Request {
+            secret,
+            name: "Notes".into(),
+            kind: KIND_CLIENT.into(),
+            machine: None,
+            app_id: Some("com.example.notes".into()),
+            scopes: vec!["providers".into(), "app".into(), "admin".into()],
+            icon: None,
+        };
+        let (mut cw, mut sr) = tokio::io::duplex(4096);
+        let (mut sw, mut cr) = tokio::io::duplex(4096);
+        let peer = Peer {
+            id: "client-1".into(),
+            profile: None,
+            scopes: Vec::new(),
+            app_id: None,
+        };
+        let serve = tokio::spawn(async move { pair.serve(peer, &mut sr, &mut sw).await });
+        write_frame(&mut cw, &req).await.unwrap();
+        let info = pending.wait_next(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(info.scopes, vec!["providers", "app"]);
+        //attempting escalation to admin fails cleanly
+        assert!(pending.resolve(
+            &info.id,
+            Some(PairApproval {
+                scopes: vec!["providers".into(), "admin".into()],
+                profile: Some("p1".into()),
+                approved_by: Some("admin-1".into()),
+            }),
+        ));
+        let resp: PairV2Response = read_frame(&mut cr).await.unwrap().unwrap();
+        serve.await.unwrap().unwrap();
+        match resp {
+            PairV2Response::Paired { scopes, .. } => assert_eq!(scopes, vec!["providers"]),
+            _ => panic!("expected paired"),
+        }
+        let saved = store.device("client-1").unwrap().unwrap();
+        assert!(saved.custom_scopes);
+        assert_eq!(saved.scopes, vec!["providers"]);
+        assert_eq!(saved.profile.as_deref(), Some("p1"));
+        assert_eq!(saved.paired_by.as_deref(), Some("admin-1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_pairs_enforces_cap_and_allows_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "sampler-hub-pending-cap-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pending = PendingPairs::new(dir.clone());
+        let make = |id: &str| PendingPairInfo {
+            id: id.into(),
+            name: format!("dev-{id}"),
+            kind: KIND_CLIENT.into(),
+            app_id: None,
+            scopes: vec!["providers".into()],
+            icon: None,
+        };
+        for i in 0..MAX_PENDING_PAIRS {
+            assert!(pending.insert(make(&format!("id-{i}"))).is_some());
+        }
+        //ninth distinct entry is rejected
+        assert!(pending.insert(make("id-overflow")).is_none());
+        //replacing an existing entry still succeeds
+        let mut updated = make("id-0");
+        updated.name = "updated".into();
+        assert!(pending.insert(updated).is_some());
+        assert_eq!(pending.first_pending().unwrap().id, "id-1");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 }

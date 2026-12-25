@@ -10,8 +10,9 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use sampler_hub_proto::{
-    ADMIN_ALPN, HUB_ALPN, LOGIN_ALPN, LOGS_ALPN, MCP_ALPN, MODELS_ALPN, PAIR_ALPN, PING_ALPN, PROFILES_ALPN,
-    PROVIDERS_ALPN, PairingLink, SECRETS_ALPN, SYNC_ALPN, UNAUTHORIZED, hub_addr,
+    ADMIN_ALPN, HUB_ALPN, LOGIN_ALPN, LOGS_ALPN, MCP_ALPN, MODELS_ALPN, PAIR_ALPN, PAIR_V2_ALPN,
+    PING_ALPN, PROFILES_ALPN, PROVIDERS_ALPN, PairingLink, SECRETS_ALPN, SYNC_ALPN, UNAUTHORIZED,
+    hub_addr,
 };
 use tracing::{info, warn};
 use tracing_subscriber::layer::SubscriberExt;
@@ -26,7 +27,9 @@ use crate::mcp::{Mcp, McpAdmin};
 use crate::name::HubName;
 use crate::passkey::PasskeyState;
 use crate::profiles::{Links, Login, Profiles};
-use crate::protocols::{Access, Admin, Pair, Ping, Protocol, Session, admit, still_allowed};
+use crate::protocols::{
+    Access, Admin, Pair, PairV2, PendingPairs, Ping, Protocol, Session, admit, still_allowed,
+};
 use crate::providers::{Providers, Target, default_targets};
 use crate::secrets::{Secrets, http_client};
 use crate::settings::Settings;
@@ -187,6 +190,7 @@ async fn start_with(
         mcp.clone(),
     ));
     let links = Arc::new(Links::default());
+    let pending_pairs = Arc::new(PendingPairs::new(data_dir.to_path_buf()));
     //one lockout for both password paths
     let profiles = Profiles {
         store: store.clone(),
@@ -203,7 +207,19 @@ async fn start_with(
                 Pair {
                     store: store.clone(),
                     name: name.clone(),
+                    links: links.clone(),
+                },
+                &store,
+            ),
+        )
+        .accept(
+            PAIR_V2_ALPN,
+            OverIroh::new(
+                PairV2 {
+                    store: store.clone(),
+                    name: name.clone(),
                     links,
+                    pending: pending_pairs.clone(),
                 },
                 &store,
             ),
@@ -231,6 +247,7 @@ async fn start_with(
                     mcp: mcp.clone(),
                     data_dir: data_dir.to_path_buf(),
                     invites: Default::default(),
+                    pending_pairs,
                     settings: settings.clone(),
                     name: name.clone(),
                     http: http.clone(),

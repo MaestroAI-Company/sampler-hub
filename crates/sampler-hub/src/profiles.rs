@@ -521,6 +521,9 @@ fn register_device(
         machine: machine
             .filter(|tag| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit())),
         profile: Some(profile.to_string()),
+        app_id: None,
+        icon: None,
+        custom_scopes: false,
     })?;
     Ok(())
 }

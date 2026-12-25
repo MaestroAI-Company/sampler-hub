@@ -14,6 +14,7 @@ use url::Url;
 
 pub const PING_ALPN: &[u8] = b"sampler/ping/0";
 pub const PAIR_ALPN: &[u8] = b"sampler/pair/1";
+pub const PAIR_V2_ALPN: &[u8] = b"sampler/pair/2";
 pub const HUB_ALPN: &[u8] = b"sampler/hub/1";
 pub const ADMIN_ALPN: &[u8] = b"sampler/admin/1";
 pub const SECRETS_ALPN: &[u8] = b"sampler/secrets/2";
@@ -26,6 +27,22 @@ pub const LOGS_ALPN: &[u8] = b"sampler/logs/1";
 pub const PROFILES_ALPN: &[u8] = b"sampler/profiles/1";
 //unpaired devices sign into a profile
 pub const LOGIN_ALPN: &[u8] = b"sampler/login/1";
+
+pub const ALL_ALPNS: &[&str] = &[
+    "sampler/ping/0",
+    "sampler/pair/1",
+    "sampler/pair/2",
+    "sampler/hub/1",
+    "sampler/admin/1",
+    "sampler/secrets/2",
+    "sampler/providers/1",
+    "sampler/sync/2",
+    "sampler/models/1",
+    "sampler/mcp/1",
+    "sampler/logs/1",
+    "sampler/profiles/1",
+    "sampler/login/1",
+];
 
 //provider configs with their keys and tokens
 pub const COLLECTION_PROVIDERS: &str = "providers";
@@ -62,6 +79,8 @@ pub const UNAUTHORIZED: u32 = 401;
 pub const SCOPE_SYNC: &str = "sync";
 pub const SCOPE_SECRETS: &str = "secrets";
 pub const SCOPE_PROVIDERS: &str = "providers";
+pub const SCOPE_MCP_USE: &str = "mcp_use";
+pub const SCOPE_APP: &str = "app";
 pub const SCOPE_ADMIN: &str = "admin";
 //own mcp servers, phones and desktops only
 pub const SCOPE_MCP: &str = "mcp";
@@ -69,6 +88,73 @@ pub const SCOPE_MCP: &str = "mcp";
 pub const KIND_PHONE: &str = "phone";
 pub const KIND_DESKTOP: &str = "desktop";
 pub const KIND_WEB: &str = "web";
+pub const KIND_CLIENT: &str = "client";
+
+pub const MAX_APP_ID_LEN: usize = 128;
+pub const MAX_APP_RECORD_BYTES: usize = 1024 * 1024;
+pub const MAX_APP_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_APP_ICON_BYTES: usize = 16 * 1024;
+
+//allows inline png or webp up to 16 kib
+pub fn valid_app_icon(icon: &str) -> bool {
+    let Some((is_png, b64)) = icon
+        .strip_prefix("data:image/png;base64,")
+        .map(|rest| (true, rest))
+        .or_else(|| {
+            icon.strip_prefix("data:image/webp;base64,")
+                .map(|rest| (false, rest))
+        })
+    else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        return false;
+    };
+    if bytes.is_empty() || bytes.len() > MAX_APP_ICON_BYTES {
+        return false;
+    }
+    if is_png {
+        bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+    } else {
+        bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP"
+    }
+}
+
+pub fn valid_app_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > MAX_APP_ID_LEN || id.contains("..") {
+        return false;
+    }
+    let mut bytes = id.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+//matches app:<app_id> or app:<app_id>:<suffix>
+pub fn is_app_collection(collection: &str, app_id: &str) -> bool {
+    if !valid_app_id(app_id) {
+        return false;
+    }
+    let prefix = format!("app:{app_id}");
+    if collection == prefix {
+        return true;
+    }
+    let Some(suffix) = collection
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_prefix(':'))
+    else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.len() <= 64
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
 
 //images travel as blob records
 const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
@@ -96,6 +182,47 @@ pub enum PairResponse {
 pub enum PairRejection {
     Invalid,
     Expired,
+    Denied,
+    InvalidScope,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PairV2Request {
+    pub secret: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub machine: Option<String>,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum PairV2Response {
+    Paired {
+        hub_name: String,
+        scopes: Vec<String>,
+    },
+    Rejected {
+        reason: PairRejection,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPairInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -125,6 +252,9 @@ pub enum HubResponse {
         //none on older hubs and empty for n0
         #[serde(default)]
         relays: Option<Vec<String>>,
+        //supported alpn strings, empty on older hubs
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        protocols: Vec<String>,
     },
     Unpaired,
     Devices {
@@ -162,6 +292,10 @@ pub enum AdminRequest {
     McpServers,
     //settings and secrets stay with their owner
     ManageMcp { id: String, action: McpAction },
+    //wait for a pending pair/2 scope prompt
+    PairWatch,
+    PairApprove { id: String, scopes: Vec<String> },
+    PairDeny { id: String },
 }
 
 //cpu share of the machine, memory in bytes
@@ -251,7 +385,13 @@ pub enum AdminResponse {
     HubRenamed { name: String },
     Profiles { profiles: Vec<ProfileInfo> },
     McpServers { servers: Vec<McpServerSummary> },
+    PairPending { request: PendingPairInfo },
+    PairResolved,
     Error { message: String },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +410,13 @@ pub struct DeviceInfo {
     //none until a profile is unlocked
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    //prevents restart from resetting approved scopes
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_scopes: bool,
 }
 
 //one person on the hub
@@ -1253,5 +1400,104 @@ mod tests {
                 .is_err()
         );
         assert!("opera://hub/pair?secret=y".parse::<PairingLink>().is_err());
+    }
+
+    #[test]
+    fn app_id_and_collection_validation() {
+        assert!(valid_app_id("com.example.notes"));
+        assert!(valid_app_id("my-app_1"));
+        assert!(!valid_app_id(""));
+        assert!(!valid_app_id(".hidden"));
+        assert!(!valid_app_id("com..example"));
+        assert!(!valid_app_id("bad/id"));
+        assert!(!valid_app_id("bad id"));
+        assert!(!valid_app_id(&"a".repeat(MAX_APP_ID_LEN + 1)));
+
+        assert!(is_app_collection("app:com.example.notes", "com.example.notes"));
+        assert!(is_app_collection("app:com.example.notes:prefs", "com.example.notes"));
+        assert!(is_app_collection("app:com.example.notes:v1:state", "com.example.notes"));
+        assert!(!is_app_collection("app:com.example.notes:", "com.example.notes"));
+        assert!(!is_app_collection("app:com.other.app", "com.example.notes"));
+        assert!(!is_app_collection("app:com.example.notes2", "com.example.notes"));
+        assert!(!is_app_collection("conversations", "com.example.notes"));
+    }
+
+    #[test]
+    fn hello_backwards_compat_and_pair_v2_round_trip() {
+        let old: HubResponse = serde_json::from_str(
+            r#"{"type":"hello","name":"home","version":"0.19.0","update":null}"#,
+        )
+        .unwrap();
+        match old {
+            HubResponse::Hello { protocols, .. } => assert!(protocols.is_empty()),
+            _ => panic!("expected hello"),
+        }
+
+        let req = PairV2Request {
+            secret: "abc".into(),
+            name: "Notes CLI".into(),
+            kind: KIND_CLIENT.into(),
+            machine: None,
+            app_id: Some("com.example.notes".into()),
+            scopes: vec![SCOPE_PROVIDERS.into(), SCOPE_APP.into()],
+            icon: None,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let parsed: PairV2Request = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.app_id.as_deref(), Some("com.example.notes"));
+        assert_eq!(parsed.scopes, vec!["providers", "app"]);
+
+        let resp = PairV2Response::Paired {
+            hub_name: "home".into(),
+            scopes: vec![SCOPE_PROVIDERS.into()],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains(r#""result":"paired""#));
+        let denied = PairV2Response::Rejected {
+            reason: PairRejection::Denied,
+        };
+        let json = serde_json::to_string(&denied).unwrap();
+        assert!(json.contains(r#""reason":"denied""#));
+    }
+
+    #[tokio::test]
+    async fn spec_test_vectors_match() {
+        let hub = EndpointId::from_bytes(&[0x11u8; 32]).unwrap();
+        assert_eq!(
+            machine_tag(&hub, "device-123"),
+            "e7043dbd374828c4f4798b611dba90d864a1ae915940c3ec743b18eb8f1fe995"
+        );
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &HubRequest::Hello).await.unwrap();
+        let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "000000107b2274797065223a2268656c6c6f227d");
+    }
+
+    #[test]
+    fn app_icon_validation() {
+        use base64::engine::general_purpose::STANDARD;
+
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        assert!(valid_app_icon(png));
+
+        let mut webp_bytes = b"RIFF\x00\x00\x00\x00WEBP".to_vec();
+        webp_bytes.extend_from_slice(b"VP8 ");
+        let webp = format!("data:image/webp;base64,{}", STANDARD.encode(&webp_bytes));
+        assert!(valid_app_icon(&webp));
+
+        let svg = format!(
+            "data:image/svg+xml;base64,{}",
+            STANDARD.encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+        );
+        assert!(!valid_app_icon(&svg));
+        assert!(!valid_app_icon("https://example.com/icon.png"));
+
+        let fake_png = format!("data:image/png;base64,{}", STANDARD.encode(b"not-a-png"));
+        assert!(!valid_app_icon(&fake_png));
+
+        let mut oversized = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        oversized.resize(MAX_APP_ICON_BYTES + 1, 0);
+        let oversized_uri = format!("data:image/png;base64,{}", STANDARD.encode(&oversized));
+        assert!(!valid_app_icon(&oversized_uri));
     }
 }

@@ -4,8 +4,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use sampler_hub_proto::{
-    DeviceInfo, KIND_DESKTOP, KIND_PHONE, KIND_WEB, PairRejection, ProfileInfo, ProfileRole,
-    SCOPE_ADMIN, SCOPE_MCP, SCOPE_PROVIDERS, SCOPE_SECRETS, SCOPE_SYNC,
+    DeviceInfo, KIND_CLIENT, KIND_DESKTOP, KIND_PHONE, KIND_WEB, PairRejection, ProfileInfo,
+    ProfileRole, SCOPE_ADMIN, SCOPE_APP, SCOPE_MCP, SCOPE_MCP_USE, SCOPE_PROVIDERS, SCOPE_SECRETS,
+    SCOPE_SYNC,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -25,16 +26,56 @@ pub fn default_scopes(kind: &str) -> Vec<String> {
             SCOPE_SYNC,
             SCOPE_SECRETS,
             SCOPE_PROVIDERS,
+            SCOPE_MCP_USE,
             SCOPE_MCP,
             SCOPE_ADMIN,
         ]
         .map(String::from)
         .to_vec(),
         //admin profiles manage the hub from a browser, never mcp servers
-        KIND_WEB => [SCOPE_SYNC, SCOPE_SECRETS, SCOPE_PROVIDERS, SCOPE_ADMIN]
-            .map(String::from)
-            .to_vec(),
+        KIND_WEB => [
+            SCOPE_SYNC,
+            SCOPE_SECRETS,
+            SCOPE_PROVIDERS,
+            SCOPE_MCP_USE,
+            SCOPE_ADMIN,
+        ]
+        .map(String::from)
+        .to_vec(),
+        KIND_CLIENT => [SCOPE_PROVIDERS, SCOPE_APP].map(String::from).to_vec(),
         _ => Vec::new(),
+    }
+}
+
+//clients can never request admin
+pub fn allowed_scopes_for_kind(kind: &str) -> &'static [&'static str] {
+    match kind {
+        KIND_PHONE | KIND_DESKTOP => &[
+            SCOPE_SYNC,
+            SCOPE_SECRETS,
+            SCOPE_PROVIDERS,
+            SCOPE_MCP_USE,
+            SCOPE_MCP,
+            SCOPE_APP,
+            SCOPE_ADMIN,
+        ],
+        KIND_WEB => &[
+            SCOPE_SYNC,
+            SCOPE_SECRETS,
+            SCOPE_PROVIDERS,
+            SCOPE_MCP_USE,
+            SCOPE_APP,
+            SCOPE_ADMIN,
+        ],
+        KIND_CLIENT => &[
+            SCOPE_PROVIDERS,
+            SCOPE_MCP_USE,
+            SCOPE_APP,
+            SCOPE_SYNC,
+            SCOPE_SECRETS,
+            SCOPE_MCP,
+        ],
+        _ => &[],
     }
 }
 
@@ -169,6 +210,10 @@ impl Store {
         let mut devices = self.devices()?;
         let mut changed = false;
         for device in &mut devices {
+            //preserve user approved scopes
+            if device.custom_scopes {
+                continue;
+            }
             let scopes = default_scopes(&device.kind);
             if device.scopes != scopes {
                 device.scopes = scopes;
@@ -192,8 +237,10 @@ impl Store {
             return Ok(false);
         };
         device.profile = Some(profile.to_string());
-        //devices paired before a scope existed get it
-        device.scopes = default_scopes(&device.kind);
+        //devices paired before a scope existed get it unless custom
+        if !device.custom_scopes {
+            device.scopes = default_scopes(&device.kind);
+        }
         write_json(&self.dir.join(DEVICES_FILE), &devices)?;
         Ok(true)
     }
@@ -246,6 +293,26 @@ impl Store {
         };
         write_json(&self.dir.join(PAIRING_FILE), &pending)?;
         Ok(secret)
+    }
+
+    //check secret without consuming it
+    pub fn validate_pairing_secret(
+        &self,
+        secret: &str,
+    ) -> Result<Result<Option<String>, PairRejection>> {
+        let _guard = self.lock.lock().unwrap();
+        let path = self.dir.join(PAIRING_FILE);
+        let Some(pending) = read_json::<PendingPairing>(&path)? else {
+            return Ok(Err(PairRejection::Invalid));
+        };
+        if pending.expires_at < unix_now() {
+            std::fs::remove_file(&path)?;
+            return Ok(Err(PairRejection::Expired));
+        }
+        if !same_secret(&pending.secret, secret) {
+            return Ok(Err(PairRejection::Invalid));
+        }
+        Ok(Ok(pending.link))
     }
 
     //the link the device joins, if any
@@ -374,7 +441,38 @@ mod tests {
             last_seen: None,
             machine: None,
             profile: None,
+            app_id: None,
+            icon: None,
+            custom_scopes: false,
         }
+    }
+
+    #[test]
+    fn refresh_and_bind_preserve_custom_scopes() {
+        let store = temp_store();
+        let owner = store.create_profile("owner").unwrap();
+        let secret = store.start_pairing().unwrap();
+        let custom = Device {
+            id: "cli".into(),
+            name: "notes".into(),
+            kind: KIND_CLIENT.into(),
+            scopes: vec![SCOPE_PROVIDERS.into()],
+            paired_at: 0,
+            paired_by: None,
+            last_seen: None,
+            machine: None,
+            profile: None,
+            app_id: Some("com.example.notes".into()),
+            icon: None,
+            custom_scopes: true,
+        };
+        store.finish_pairing(&secret, custom).unwrap().unwrap();
+        store.refresh_scopes().unwrap();
+        store.bind_device("cli", &owner.id).unwrap();
+        let saved = store.device("cli").unwrap().unwrap();
+        assert_eq!(saved.scopes, vec![SCOPE_PROVIDERS]);
+        assert!(saved.custom_scopes);
+        assert_eq!(saved.app_id.as_deref(), Some("com.example.notes"));
     }
 
     #[test]
