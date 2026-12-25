@@ -1,11 +1,10 @@
-## Shared llama.cpp runtime with Opera Desktop
+## Passkey sign-in
 
-When Sampler-Hub runs embedded inside Opera Desktop, both now share the same `llama-server` process and installed GGUF models instead of running separate copies. Turning off or stopping the embedded hub keeps desktop on-device chat running, and hub context settings take precedence when set.
+Profiles can now register WebAuthn passkeys and use them to pair and unlock a new device without typing a pairing code or password (when the authenticator supports PRF; otherwise the profile password is used as a fallback). Hub admins can enable or disable passkey sign-in per hub in settings.
 
-Update Opera to use the integrated desktop `llama.cpp` provider with shared models.
+Update Opera to register and sign in with passkeys across web, desktop, Android, and iOS.
 
-## Download and Windows cleanup fixes
+## Reliability fixes
 
-- Fixed progress reporting and naming for nested Hugging Face paths, split models, and multimodal projectors (`mmproj`).
-- Scoped `reasoning = off` presets cleanly per model.
-- Added a Windows job object and retry cleanup so deleting or restarting a loaded model no longer fails with file-lock errors.
+- Fixed a lock held across QUIC connection handshakes in the client that could stall concurrent requests when a peer took time to respond.
+- Added CBOR attestation parsing in the client so mobile passkey authenticators that return `attestationObject` without a separate SPKI key register cleanly.
