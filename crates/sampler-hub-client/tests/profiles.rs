@@ -355,3 +355,252 @@ async fn profiles_lock_and_link() {
     hub.await.unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passkey_sign_in_and_revocation() {
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    use sampler_hub_client::{NewPasskey, PasskeyAssertion};
+    use sha2::{Digest, Sha256};
+
+    fn der_wrap(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn es256_spki(raw_public: &[u8]) -> Vec<u8> {
+        let alg_id = der_wrap(
+            0x30,
+            &[
+                0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86,
+                0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+            ],
+        );
+        let mut bits = vec![0x00];
+        bits.extend_from_slice(raw_public);
+        der_wrap(0x30, &[alg_id, der_wrap(0x03, &bits)].concat())
+    }
+
+    struct TestPasskey<'a> {
+        kp: &'a EcdsaKeyPair,
+        rng: &'a SystemRandom,
+        cred_id: &'a str,
+        user_handle: &'a str,
+        rp_id: &'a str,
+        origin: &'a str,
+    }
+
+    impl TestPasskey<'_> {
+        fn sign(
+            &self,
+            challenge_b64: &str,
+            sign_count: u32,
+            timestamp: Option<u64>,
+            nonce: Option<String>,
+            prf_output: Option<String>,
+        ) -> PasskeyAssertion {
+            let mut auth_data = Vec::new();
+            auth_data.extend_from_slice(&Sha256::digest(self.rp_id.as_bytes()));
+            auth_data.push(0x05);
+            auth_data.extend_from_slice(&sign_count.to_be_bytes());
+            let client_bytes = serde_json::to_vec(&serde_json::json!({
+                "type": "webauthn.get",
+                "challenge": challenge_b64,
+                "origin": self.origin,
+            }))
+            .unwrap();
+            let mut signed = auth_data.clone();
+            signed.extend_from_slice(&Sha256::digest(&client_bytes));
+            let sig = self.kp.sign(self.rng, &signed).unwrap();
+            PasskeyAssertion {
+                credential_id: self.cred_id.into(),
+                user_handle: self.user_handle.into(),
+                authenticator_data: URL_SAFE_NO_PAD.encode(auth_data),
+                client_data_json: URL_SAFE_NO_PAD.encode(client_bytes),
+                signature: URL_SAFE_NO_PAD.encode(sig.as_ref()),
+                timestamp,
+                nonce,
+                prf_output,
+            }
+        }
+    }
+
+    let data_dir = std::env::temp_dir().join(format!("sampler-hub-passkey-{}", random_hex::<8>()));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let hub = tokio::spawn({
+        let data_dir = data_dir.clone();
+        async move {
+            sampler_hub::hub::run(&data_dir, async {
+                let _ = stop_rx.await;
+            })
+            .await
+        }
+    });
+
+    let phone = new_client();
+    let hub_ref = pair(&phone, &data_dir, "phone").await;
+    let owner = phone
+        .create_profile(hub_ref.clone(), "Alice".into(), "correct horse".into())
+        .await
+        .unwrap();
+    phone
+        .push(
+            hub_ref.clone(),
+            "conversations".into(),
+            vec![record("c1", r#"{"title":"passkey works"}"#)],
+        )
+        .await
+        .unwrap();
+
+    //register passkey with prf
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let prep_add = phone.passkey_prepare_add(hub_ref.clone()).unwrap();
+    let prf_b64 = URL_SAFE_NO_PAD.encode([0x55u8; 32]);
+    let rp_id = "chat.maestroai.company";
+    let origin = "https://chat.maestroai.company";
+    let cred_id = format!("cred-{}", random_hex::<8>());
+    let info = phone
+        .passkey_add(
+            hub_ref.clone(),
+            NewPasskey {
+                credential_id: cred_id.clone(),
+                label: "Laptop".into(),
+                alg: -7,
+                public_key: URL_SAFE_NO_PAD.encode(es256_spki(kp.public_key().as_ref())),
+                rp_id: rp_id.into(),
+                origin: origin.into(),
+                prf_output: Some(prf_b64.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(info.has_prf);
+    assert_eq!(phone.passkeys(hub_ref.clone()).await.unwrap().len(), 1);
+
+    //passkey works without lan discovery
+    let mut settings = phone.hub_settings(hub_ref.clone()).await.unwrap();
+    settings.lan_discovery = false;
+    phone.set_hub_settings(hub_ref.clone(), settings.clone()).await.unwrap();
+
+    //one tap login on new device
+    let tk = TestPasskey {
+        kp: &kp,
+        rng: &rng,
+        cred_id: &cred_id,
+        user_handle: &prep_add.user_handle,
+        rp_id,
+        origin,
+    };
+    let web = new_client();
+    let login = web.passkey_prepare_login().unwrap();
+    let assertion = tk.sign(
+        &login.challenge,
+        1,
+        Some(login.timestamp),
+        Some(login.nonce.clone()),
+        Some(prf_b64.clone()),
+    );
+    let signed = web
+        .passkey_sign_in(assertion.clone(), "Opera Web".into(), "web".into(), None, None)
+        .await
+        .unwrap();
+    assert!(signed.retry_challenge.is_none());
+    let web_hub = signed.hub.unwrap();
+    let web_profile = signed.profile.unwrap();
+    assert_eq!(web_profile.key, owner.key);
+    let pulled = web
+        .pull(web_hub.clone(), "conversations".into(), 0)
+        .await
+        .unwrap();
+    assert_eq!(pulled.records[0].payload.as_deref(), Some(r#"{"title":"passkey works"}"#));
+
+    //replay is rejected
+    assert!(
+        web.passkey_sign_in(assertion.clone(), "Opera Web".into(), "web".into(), None, None)
+            .await
+            .is_err()
+    );
+
+    //wrong peer fails even signed
+    let other = new_client();
+    assert!(
+        other
+            .passkey_sign_in(assertion, "Evil".into(), "web".into(), None, None)
+            .await
+            .is_err()
+    );
+
+    //clock skew triggers hub challenge
+    let skewed = tk.sign(
+        &login.challenge,
+        2,
+        Some(login.timestamp.saturating_sub(600)),
+        Some(URL_SAFE_NO_PAD.encode([9u8; 24])),
+        Some(prf_b64),
+    );
+    let retry = web
+        .passkey_sign_in(skewed, "Opera Web".into(), "web".into(), None, None)
+        .await
+        .unwrap();
+    let challenge = retry.retry_challenge.expect("expected clock skew challenge");
+    let retried = tk.sign(&challenge, 2, None, None, None);
+    //missing prf falls back to password
+    let locked = web
+        .passkey_sign_in(retried, "Opera Web".into(), "web".into(), None, None)
+        .await
+        .unwrap();
+    assert!(locked.hub.is_some());
+    assert!(locked.profile.is_none());
+    assert_eq!(locked.locked_profile.unwrap().id, owner.profile.id);
+
+    //disabling passkey login blocks sign in
+    settings.passkey_login = false;
+    phone.set_hub_settings(hub_ref.clone(), settings.clone()).await.unwrap();
+    let blocked_login = web.passkey_prepare_login().unwrap();
+    let blocked = tk.sign(
+        &blocked_login.challenge,
+        3,
+        Some(blocked_login.timestamp),
+        Some(blocked_login.nonce),
+        None,
+    );
+    assert!(
+        web.passkey_sign_in(blocked, "Opera Web".into(), "web".into(), None, None)
+            .await
+            .is_err()
+    );
+
+    //revoke passkey and verify rejection
+    settings.passkey_login = true;
+    phone.set_hub_settings(hub_ref.clone(), settings).await.unwrap();
+    phone.remove_passkey(hub_ref.clone(), info.id).await.unwrap();
+    assert!(phone.passkeys(hub_ref).await.unwrap().is_empty());
+    let revoked_login = web.passkey_prepare_login().unwrap();
+    let revoked = tk.sign(
+        &revoked_login.challenge,
+        4,
+        Some(revoked_login.timestamp),
+        Some(revoked_login.nonce),
+        None,
+    );
+    assert!(
+        web.passkey_sign_in(revoked, "Opera Web".into(), "web".into(), None, None)
+            .await
+            .is_err()
+    );
+
+    stop_tx.send(()).unwrap();
+    hub.await.unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

@@ -8,7 +8,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use sampler_hub_proto::{LockedKey, Record};
+use sampler_hub_proto::{LockedKey, PasskeyLockedKey, Record};
 use sha2::{Digest, Sha256};
 
 const NONCE_BYTES: usize = 24;
@@ -104,6 +104,41 @@ pub fn unlock(derived: &Derived, locked: &LockedKey) -> Result<Key> {
     plain
         .try_into()
         .map_err(|_| anyhow!("a profile key has 32 bytes"))
+}
+
+//seals profile key with prf
+pub fn wrap_with_prf(key: &Key, prf_output: &[u8]) -> Result<PasskeyLockedKey> {
+    if prf_output.len() < 16 {
+        bail!("prf output too short");
+    }
+    let salt = random::<16>()?;
+    let wrap_key = prf_wrap_key(prf_output, &salt)?;
+    let wrapped = seal(&wrap_key, b"opera-profile-key-1", key)?;
+    Ok(PasskeyLockedKey {
+        salt: B64.encode(salt),
+        wrapped: B64.encode(wrapped),
+    })
+}
+
+pub fn unwrap_with_prf(locked: &PasskeyLockedKey, prf_output: &[u8]) -> Result<Key> {
+    if prf_output.len() < 16 {
+        bail!("prf output too short");
+    }
+    let salt = B64.decode(&locked.salt)?;
+    let wrap_key = prf_wrap_key(prf_output, &salt)?;
+    let plain = open(&wrap_key, b"opera-profile-key-1", &B64.decode(&locked.wrapped)?)
+        .map_err(|_| anyhow!("passkey cannot unlock this profile"))?;
+    plain
+        .try_into()
+        .map_err(|_| anyhow!("a profile key has 32 bytes"))
+}
+
+fn prf_wrap_key(prf_output: &[u8], salt: &[u8]) -> Result<Key> {
+    let mut out = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(salt), prf_output)
+        .expand(b"opera-passkey-wrap-1", &mut out)
+        .map_err(|_| anyhow!("hkdf failed"))?;
+    Ok(out)
 }
 
 //hides ids, payloads and tombstones
@@ -455,5 +490,15 @@ mod tests {
             commitment("pub"),
             "59844e0623636fd23025353c1277049baecbf2c54bef334926e7a6fd07de7b3f"
         );
+    }
+
+    #[test]
+    fn prf_wrap_round_trip() {
+        let key = new_key().unwrap();
+        let prf = [0x42u8; 32];
+        let locked = wrap_with_prf(&key, &prf).unwrap();
+        assert_eq!(unwrap_with_prf(&locked, &prf).unwrap(), key);
+        assert!(unwrap_with_prf(&locked, &[0x24u8; 32]).is_err());
+        assert!(wrap_with_prf(&key, &[1u8; 8]).is_err());
     }
 }

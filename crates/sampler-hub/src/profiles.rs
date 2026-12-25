@@ -5,15 +5,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
+use iroh::EndpointId;
 use sampler_hub_proto::{
     LockedKey, LoginRequest, LoginResponse, ProfileInfo, ProfileRequest, ProfileResponse,
-    ProfileRole, auth_hash, clean_device_name, read_frame, write_frame,
+    ProfileRole, auth_hash, clean_device_name, passkey_login_challenge, read_frame, write_frame,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use crate::db::{Db, ProfileKey};
+use crate::passkey::{self, CLOCK_WINDOW_SECS, MAX_PASSKEYS_PER_PROFILE, PasskeyState, StoredPasskey};
 use crate::protocols::{Access, Peer, Protocol};
 use crate::settings::Settings;
 use crate::store::{Device, PAIRING_TTL, Store, default_scopes, unix_now};
@@ -204,6 +206,64 @@ impl Profiles {
                     denied,
                 }
             }
+            ProfileRequest::AddPasskey {
+                credential_id,
+                label,
+                alg,
+                public_key,
+                rp_id,
+                origin,
+                locked,
+            } => {
+                let profile = peer.profile()?;
+                if credential_id.is_empty() || credential_id.len() > MAX_CREDENTIAL_ID {
+                    bail!("invalid passkey id");
+                }
+                passkey::validate_registration(alg, &public_key, &rp_id, &origin)?;
+                if let Some(existing) = self.db.passkey(&credential_id)?
+                    && existing.profile != profile
+                {
+                    bail!("passkey already registered");
+                }
+                let count = self.db.passkeys_for_profile(profile)?.len();
+                if count >= MAX_PASSKEYS_PER_PROFILE {
+                    bail!("too many passkeys on this profile");
+                }
+                let label = clean_device_name(&label).unwrap_or_else(|| "Passkey".to_string());
+                let stored = StoredPasskey {
+                    id: credential_id,
+                    profile: profile.to_string(),
+                    label,
+                    alg,
+                    public_key,
+                    rp_id,
+                    origin,
+                    sign_count: 0,
+                    locked,
+                    created_at: unix_now(),
+                    last_used: None,
+                };
+                self.db.put_passkey(&stored)?;
+                info!("{} added passkey {}", short(&peer.id), stored.label);
+                ProfileResponse::Passkey {
+                    passkey: stored.info(),
+                }
+            }
+            ProfileRequest::Passkeys => {
+                let profile = peer.profile()?;
+                let passkeys = self
+                    .db
+                    .passkeys_for_profile(profile)?
+                    .into_iter()
+                    .map(|p| p.info())
+                    .collect();
+                ProfileResponse::Passkeys { passkeys }
+            }
+            ProfileRequest::RemovePasskey { id } => {
+                let profile = peer.profile()?;
+                self.db.remove_passkey(profile, &id)?;
+                ProfileResponse::Done
+            }
         })
     }
 
@@ -270,12 +330,14 @@ impl Profiles {
     }
 }
 
-//sampler/login/1, open while the hub is discoverable
+//password on lan and passkey anywhere
 #[derive(Clone)]
 pub struct Login {
     pub profiles: Profiles,
     pub settings: Arc<Settings>,
     pub name: Arc<crate::name::HubName>,
+    pub relays: Vec<String>,
+    pub passkeys: Arc<PasskeyState>,
 }
 
 impl std::fmt::Debug for Login {
@@ -307,16 +369,23 @@ impl Protocol for Login {
 
 impl Login {
     fn handle(&self, peer: &Peer, request: LoginRequest) -> Result<LoginResponse> {
-        //hidden hubs only pair with a code
-        if !self.settings.get().lan_discovery {
-            bail!("this hub only pairs with a code");
-        }
         let profiles = &self.profiles;
+        let require_lan = || -> Result<()> {
+            //hidden hubs only pair with a code
+            if !self.settings.get().lan_discovery {
+                bail!("this hub only pairs with a code");
+            }
+            Ok(())
+        };
         Ok(match request {
-            LoginRequest::List => LoginResponse::Profiles {
-                profiles: profiles.store.profiles()?,
-            },
+            LoginRequest::List => {
+                require_lan()?;
+                LoginResponse::Profiles {
+                    profiles: profiles.store.profiles()?,
+                }
+            }
             LoginRequest::Cost { profile } => {
+                require_lan()?;
                 let key = profiles.key(&profile)?;
                 LoginResponse::Cost {
                     salt: key.locked.salt,
@@ -331,24 +400,10 @@ impl Login {
                 kind,
                 machine,
             } => {
+                require_lan()?;
                 let key = profiles.check_password(&profile, &auth_key)?;
                 let info = profiles.profile(&profile)?;
-                let kind: String = kind.chars().take(MAX_KIND).collect();
-                let name =
-                    clean_device_name(&name).ok_or_else(|| anyhow!("a device needs a name"))?;
-                profiles.store.add_device(Device {
-                    id: peer.id.clone(),
-                    name: name.clone(),
-                    scopes: default_scopes(&kind),
-                    kind,
-                    paired_at: unix_now(),
-                    paired_by: None,
-                    last_seen: Some(unix_now()),
-                    //only a hash fits
-                    machine: machine
-                        .filter(|tag| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit())),
-                    profile: Some(profile),
-                })?;
+                register_device(profiles, peer, &profile, &name, &kind, machine)?;
                 info!("{name} ({}) signed into {}", short(&peer.id), info.name);
                 LoginResponse::Unlocked {
                     hub_name: self.name.get(),
@@ -356,10 +411,121 @@ impl Login {
                     locked: key.locked,
                 }
             }
+            LoginRequest::PasskeyChallenge => {
+                if !self.settings.get().passkey_login {
+                    bail!("passkey sign-in is disabled");
+                }
+                LoginResponse::Challenge {
+                    challenge: self.passkeys.issue_challenge(&peer.id)?,
+                }
+            }
+            LoginRequest::PasskeySignIn {
+                credential_id,
+                authenticator_data,
+                client_data_json,
+                signature,
+                timestamp,
+                nonce,
+                name,
+                kind,
+                machine,
+            } => {
+                if !self.settings.get().passkey_login {
+                    bail!("passkey sign-in is disabled");
+                }
+                let limit_key = format!("pk:{credential_id}");
+                profiles.tries.attempt(&limit_key)?;
+                let expected = match (timestamp, nonce) {
+                    (Some(ts), Some(nonce_b64)) => {
+                        if ts.abs_diff(unix_now()) > CLOCK_WINDOW_SECS {
+                            //clock skew skips lockout
+                            profiles.tries.passed(&limit_key);
+                            return Ok(LoginResponse::ClockSkew {
+                                challenge: self.passkeys.issue_challenge(&peer.id)?,
+                            });
+                        }
+                        let nonce_bytes = passkey::decode_b64url(&nonce_b64)?;
+                        if !(16..=64).contains(&nonce_bytes.len()) {
+                            bail!("invalid passkey nonce");
+                        }
+                        self.passkeys.claim_nonce(&peer.id, &nonce_bytes)?;
+                        let peer_ep: EndpointId = peer
+                            .id
+                            .parse()
+                            .map_err(|_| anyhow!("invalid device id"))?;
+                        passkey_login_challenge(&peer_ep, ts, &nonce_bytes)
+                    }
+                    (None, None) => self
+                        .passkeys
+                        .take_challenge(&peer.id)
+                        .ok_or_else(|| anyhow!("missing or expired challenge"))?,
+                    _ => bail!("incomplete passkey challenge"),
+                };
+                let mut stored = profiles
+                    .db
+                    .passkey(&credential_id)?
+                    .ok_or_else(|| anyhow!("unknown passkey"))?;
+                let new_count = passkey::verify_assertion(
+                    &stored,
+                    &expected,
+                    &authenticator_data,
+                    &client_data_json,
+                    &signature,
+                )?;
+                profiles.tries.passed(&limit_key);
+                if new_count > 0 {
+                    stored.sign_count = new_count;
+                }
+                stored.last_used = Some(unix_now());
+                profiles.db.put_passkey(&stored)?;
+                let info = profiles.profile(&stored.profile)?;
+                let profile_key = profiles.key(&stored.profile)?;
+                register_device(profiles, peer, &stored.profile, &name, &kind, machine)?;
+                info!(
+                    "{name} ({}) signed into {} with passkey {}",
+                    short(&peer.id),
+                    info.name,
+                    stored.label
+                );
+                LoginResponse::PasskeyUnlocked {
+                    hub_name: self.name.get(),
+                    profile: info,
+                    passkey_locked: stored.locked,
+                    locked: profile_key.locked,
+                    relays: self.relays.clone(),
+                }
+            }
         })
     }
 }
 
+fn register_device(
+    profiles: &Profiles,
+    peer: &Peer,
+    profile: &str,
+    name: &str,
+    kind: &str,
+    machine: Option<String>,
+) -> Result<()> {
+    let kind: String = kind.chars().take(MAX_KIND).collect();
+    let name = clean_device_name(name).ok_or_else(|| anyhow!("a device needs a name"))?;
+    profiles.store.add_device(Device {
+        id: peer.id.clone(),
+        name,
+        scopes: default_scopes(&kind),
+        kind,
+        paired_at: unix_now(),
+        paired_by: None,
+        last_seen: Some(unix_now()),
+        //only a hash fits
+        machine: machine
+            .filter(|tag| tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit())),
+        profile: Some(profile.to_string()),
+    })?;
+    Ok(())
+}
+
+const MAX_CREDENTIAL_ID: usize = 512;
 const MAX_KIND: usize = 64;
 const MAX_BUTTERFLY: usize = 32;
 

@@ -13,21 +13,23 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use sampler_hub_proto::HubSettings as ProtoSettings;
 use sampler_hub_proto::invite::{self, INVITE_ALPN, InviteRequest, InviteResponse};
 use sampler_hub_proto::{
     ADMIN_ALPN, AdminRequest, AdminResponse, ForwardHead, HUB_ALPN, HubRequest, HubResponse,
-    LOGS_ALPN, LogsRequest, LogsResponse, MODELS_ALPN, ModelsRequest, ModelsResponse, PAIR_ALPN, PROFILES_ALPN, PROVIDERS_ALPN,
-    PairRejection, PairRequest, PairResponse, PairingLink, ProfileInfo, ProfileRequest,
-    ProfileResponse, ProfileRole, ProvidersRequest, ProvidersResponse, Record, SECRET_COLLECTIONS,
-    SECRETS_ALPN, SYNC_ALPN, SecretsRequest, SecretsResponse, SyncRequest, SyncResponse,
-    UNAUTHORIZED, auth_hash, hub_addr, machine_tag, read_frame, request, write_frame,
+    LOGIN_ALPN, LOGS_ALPN, LoginRequest, LoginResponse, LogsRequest, LogsResponse, MODELS_ALPN,
+    ModelsRequest, ModelsResponse,
+    PAIR_ALPN, PROFILES_ALPN, PROVIDERS_ALPN, PairRejection, PairRequest, PairResponse, PairingLink,
+    ProfileInfo, ProfileRequest, ProfileResponse, ProfileRole, ProvidersRequest, ProvidersResponse,
+    Record, SECRET_COLLECTIONS, SECRETS_ALPN, SYNC_ALPN, SecretsRequest, SecretsResponse,
+    SyncRequest, SyncResponse, UNAUTHORIZED, auth_hash, decode_passkey_user_handle,
+    encode_passkey_user_handle, hub_addr, machine_tag, passkey_login_challenge, passkey_prf_salt,
+    read_frame, request, write_frame,
 };
-//login is native only
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-use sampler_hub_proto::{LOGIN_ALPN, LoginRequest, LoginResponse};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use tokio::sync::{Mutex, OnceCell};
@@ -132,6 +134,12 @@ pub struct HubSettings {
     pub keep_alive: u32,
     pub parallel: u32,
     pub update_checks: bool,
+    #[serde(default = "default_true")]
+    pub passkey_login: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +399,91 @@ pub struct LinkProgress {
     pub digits: Option<String>,
     pub profile: Option<UnlockedProfile>,
     pub denied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    derive(uniffi::Record)
+)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyInfo {
+    pub id: String,
+    pub label: String,
+    pub rp_id: String,
+    pub has_prf: bool,
+    pub created_at: u64,
+    pub last_used: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    derive(uniffi::Record)
+)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyAddParams {
+    pub user_handle: String,
+    pub prf_salt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    derive(uniffi::Record)
+)]
+#[serde(rename_all = "camelCase")]
+pub struct NewPasskey {
+    pub credential_id: String,
+    pub label: String,
+    pub alg: i32,
+    pub public_key: String,
+    pub rp_id: String,
+    pub origin: String,
+    pub prf_output: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    derive(uniffi::Record)
+)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyLoginParams {
+    pub challenge: String,
+    pub timestamp: u64,
+    pub nonce: String,
+    pub prf_salt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    derive(uniffi::Record)
+)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyAssertion {
+    pub credential_id: String,
+    pub user_handle: String,
+    pub authenticator_data: String,
+    pub client_data_json: String,
+    pub signature: String,
+    pub timestamp: Option<u64>,
+    pub nonce: Option<String>,
+    pub prf_output: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(
+    not(all(target_family = "wasm", target_os = "unknown")),
+    derive(uniffi::Record)
+)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeySignedIn {
+    pub hub: Option<PairedHub>,
+    pub profile: Option<UnlockedProfile>,
+    pub locked_profile: Option<HubProfile>,
+    pub retry_challenge: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -739,6 +832,157 @@ impl HubClient {
             .await
     }
 
+    pub fn passkey_prepare_add(&self, hub: PairedHub) -> Result<PasskeyAddParams, HubError> {
+        let hub_id: EndpointId = hub
+            .id
+            .parse()
+            .map_err(|_| HubError::Internal("invalid hub id".into()))?;
+        let user_handle = encode_passkey_user_handle(&hub_id, &hub.relays);
+        Ok(PasskeyAddParams {
+            user_handle: URL_SAFE_NO_PAD.encode(user_handle),
+            prf_salt: URL_SAFE_NO_PAD.encode(passkey_prf_salt()),
+        })
+    }
+
+    pub async fn passkey_add(
+        &self,
+        hub: PairedHub,
+        input: NewPasskey,
+    ) -> Result<PasskeyInfo, HubError> {
+        let locked = match input.prf_output {
+            Some(prf_b64) if !prf_b64.is_empty() => {
+                let prf = decode_b64url(&prf_b64)?;
+                let key = self.unlocked()?.key;
+                Some(profile::wrap_with_prf(&key, &prf).map_err(internal)?)
+            }
+            _ => None,
+        };
+        let request = ProfileRequest::AddPasskey {
+            credential_id: input.credential_id,
+            label: input.label,
+            alg: input.alg,
+            public_key: input.public_key,
+            rp_id: input.rp_id,
+            origin: input.origin,
+            locked,
+        };
+        match self.profile_request(&hub, request).await? {
+            ProfileResponse::Passkey { passkey } => Ok(passkey_info(passkey)),
+            other => Err(unexpected_profile(other)),
+        }
+    }
+
+    pub async fn passkeys(&self, hub: PairedHub) -> Result<Vec<PasskeyInfo>, HubError> {
+        match self.profile_request(&hub, ProfileRequest::Passkeys).await? {
+            ProfileResponse::Passkeys { passkeys } => {
+                Ok(passkeys.into_iter().map(passkey_info).collect())
+            }
+            other => Err(unexpected_profile(other)),
+        }
+    }
+
+    pub async fn remove_passkey(&self, hub: PairedHub, id: String) -> Result<(), HubError> {
+        match self
+            .profile_request(&hub, ProfileRequest::RemovePasskey { id })
+            .await?
+        {
+            ProfileResponse::Done => Ok(()),
+            other => Err(unexpected_profile(other)),
+        }
+    }
+
+    pub fn passkey_prepare_login(&self) -> Result<PasskeyLoginParams, HubError> {
+        let mut nonce = [0u8; 24];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| HubError::Internal(format!("no system randomness: {e}")))?;
+        let timestamp = unix_now_secs();
+        let peer = self.secret_key.public();
+        let challenge = passkey_login_challenge(&peer, timestamp, &nonce);
+        Ok(PasskeyLoginParams {
+            challenge: URL_SAFE_NO_PAD.encode(challenge),
+            timestamp,
+            nonce: URL_SAFE_NO_PAD.encode(nonce),
+            prf_salt: URL_SAFE_NO_PAD.encode(passkey_prf_salt()),
+        })
+    }
+
+    pub async fn passkey_sign_in(
+        &self,
+        assertion: PasskeyAssertion,
+        device_name: String,
+        kind: String,
+        machine: Option<String>,
+        relay_override: Option<String>,
+    ) -> Result<PasskeySignedIn, HubError> {
+        let handle = decode_b64url(&assertion.user_handle)?;
+        let (hub_id, mut relays) = decode_passkey_user_handle(&handle).map_err(internal)?;
+        if relays.is_empty()
+            && let Some(url) = relay_override.filter(|s| !s.trim().is_empty())
+        {
+            relays.push(url.trim().to_string());
+        }
+        let target = PairedHub {
+            id: hub_id.to_string(),
+            name: String::new(),
+            relays: relays.clone(),
+        };
+        let request = LoginRequest::PasskeySignIn {
+            credential_id: assertion.credential_id,
+            authenticator_data: assertion.authenticator_data,
+            client_data_json: assertion.client_data_json,
+            signature: assertion.signature,
+            timestamp: assertion.timestamp,
+            nonce: assertion.nonce,
+            name: device_name,
+            kind,
+            machine: machine.map(|raw| machine_tag(&hub_id, &raw)),
+        };
+        match self.login_request(&target, request).await? {
+            LoginResponse::ClockSkew { challenge } => Ok(PasskeySignedIn {
+                hub: None,
+                profile: None,
+                locked_profile: None,
+                retry_challenge: Some(challenge),
+            }),
+            LoginResponse::PasskeyUnlocked {
+                hub_name,
+                profile,
+                passkey_locked,
+                locked,
+                relays: hub_relays,
+            } => {
+                let effective_relays = if hub_relays.is_empty() {
+                    relays
+                } else {
+                    hub_relays
+                };
+                let hub = PairedHub {
+                    id: hub_id.to_string(),
+                    name: hub_name,
+                    relays: effective_relays,
+                };
+                let unlocked = match (passkey_locked, assertion.prf_output) {
+                    (Some(wrapped), Some(prf_b64)) if !prf_b64.is_empty() => {
+                        let prf = decode_b64url(&prf_b64)?;
+                        match profile::unwrap_with_prf(&wrapped, &prf) {
+                            Ok(key) => Some(self.unlocked_with(profile.clone(), key, Some(locked))?),
+                            Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let locked_profile = unlocked.is_none().then(|| hub_profile(profile));
+                Ok(PasskeySignedIn {
+                    hub: Some(hub),
+                    profile: unlocked,
+                    locked_profile,
+                    retry_challenge: None,
+                })
+            }
+            other => Err(HubError::Internal(format!("unexpected answer {other:?}"))),
+        }
+    }
+
     pub async fn set_profile_role(
         &self,
         hub: PairedHub,
@@ -1050,6 +1294,7 @@ impl HubClient {
             keep_alive: settings.keep_alive,
             parallel: settings.parallel,
             update_checks: settings.update_checks,
+            passkey_login: settings.passkey_login,
         };
         self.admin(&hub, AdminRequest::SetSettings { settings })
             .await
@@ -1422,7 +1667,6 @@ impl HubClient {
         }
     }
 
-    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     async fn login_request(
         &self,
         hub: &PairedHub,
@@ -1859,8 +2103,39 @@ impl From<ProtoSettings> for HubSettings {
             keep_alive: settings.keep_alive,
             parallel: settings.parallel,
             update_checks: settings.update_checks,
+            passkey_login: settings.passkey_login,
         }
     }
+}
+
+fn passkey_info(info: sampler_hub_proto::PasskeyInfo) -> PasskeyInfo {
+    PasskeyInfo {
+        id: info.id,
+        label: info.label,
+        rp_id: info.rp_id,
+        has_prf: info.has_prf,
+        created_at: info.created_at,
+        last_used: info.last_used,
+    }
+}
+
+fn decode_b64url(text: &str) -> Result<Vec<u8>, HubError> {
+    URL_SAFE_NO_PAD
+        .decode(text.trim_end_matches('='))
+        .map_err(|e| HubError::Internal(format!("invalid base64url: {e}")))
+}
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+fn unix_now_secs() -> u64 {
+    (js_sys::Date::now() / 1000.0) as u64
 }
 
 //a cloud restore has no hub to ask

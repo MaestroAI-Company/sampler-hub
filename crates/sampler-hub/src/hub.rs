@@ -24,6 +24,7 @@ use crate::lan;
 use crate::llama::{Bundled, Llama, Models};
 use crate::mcp::{Mcp, McpAdmin};
 use crate::name::HubName;
+use crate::passkey::PasskeyState;
 use crate::profiles::{Links, Login, Profiles};
 use crate::protocols::{Access, Admin, Pair, Ping, Protocol, Session, admit, still_allowed};
 use crate::providers::{Providers, Target, default_targets};
@@ -246,6 +247,8 @@ async fn start_with(
                     profiles,
                     settings: settings.clone(),
                     name,
+                    relays: config.relays.iter().map(|url| url.to_string()).collect(),
+                    passkeys: Arc::new(PasskeyState::default()),
                 },
                 &store,
             ),

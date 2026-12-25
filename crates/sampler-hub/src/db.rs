@@ -7,6 +7,7 @@ use tokio::sync::watch;
 use anyhow::{Context, Result, anyhow, bail};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use crate::passkey::StoredPasskey;
 use sampler_hub_proto::{LockedKey, Record};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,12 @@ impl Db {
                 server TEXT PRIMARY KEY,
                 secrets BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS passkeys (
+                id TEXT PRIMARY KEY,
+                profile TEXT NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS passkeys_profile ON passkeys (profile);
             DROP TABLE IF EXISTS grants;
             PRAGMA user_version = {SCHEMA_VERSION};"
         ))?;
@@ -211,6 +218,7 @@ impl Db {
             "DELETE FROM profile_keys WHERE profile = ?1",
             params![profile],
         )?;
+        conn.execute("DELETE FROM passkeys WHERE profile = ?1", params![profile])?;
         Ok(())
     }
 
@@ -280,6 +288,62 @@ impl Db {
             .unwrap()
             .execute("DELETE FROM mcp_secrets WHERE server = ?1", params![server])?;
         Ok(())
+    }
+
+    pub fn put_passkey(&self, passkey: &StoredPasskey) -> Result<()> {
+        let sealed = self.seal(
+            &aad(&["passkeys", &passkey.id]),
+            &serde_json::to_vec(passkey)?,
+        )?;
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO passkeys (id, profile, data) VALUES (?1, ?2, ?3)",
+            params![passkey.id, passkey.profile, sealed],
+        )?;
+        Ok(())
+    }
+
+    pub fn passkey(&self, id: &str) -> Result<Option<StoredPasskey>> {
+        let sealed: Option<Vec<u8>> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT data FROM passkeys WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match sealed {
+            Some(sealed) => Ok(Some(serde_json::from_slice(
+                &self.unseal(&aad(&["passkeys", id]), &sealed)?,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn passkeys_for_profile(&self, profile: &str) -> Result<Vec<StoredPasskey>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, data FROM passkeys WHERE profile = ?1")?;
+        let rows = stmt.query_map(params![profile], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out: Vec<StoredPasskey> = Vec::new();
+        for row in rows {
+            let (id, sealed) = row?;
+            out.push(serde_json::from_slice(
+                &self.unseal(&aad(&["passkeys", &id]), &sealed)?,
+            )?);
+        }
+        out.sort_by_key(|p| p.created_at);
+        Ok(out)
+    }
+
+    pub fn remove_passkey(&self, profile: &str, id: &str) -> Result<bool> {
+        let deleted = self.conn.lock().unwrap().execute(
+            "DELETE FROM passkeys WHERE id = ?1 AND profile = ?2",
+            params![id, profile],
+        )?;
+        Ok(deleted > 0)
     }
 
     fn seal(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
@@ -496,5 +560,38 @@ mod tests {
         //a second open keeps the rows
         let db = Db::open_with_key(&path, &[7u8; 32]).unwrap();
         assert_eq!(db.pull("p", "conversations", 0, 10).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn passkeys_are_sealed_and_removed_with_profile() {
+        let db = temp_db();
+        let passkey = StoredPasskey {
+            id: "cred-1".into(),
+            profile: "alice".into(),
+            label: "Phone".into(),
+            alg: -7,
+            public_key: "secret-spki-marker".into(),
+            rp_id: "chat.maestroai.company".into(),
+            origin: "https://chat.maestroai.company".into(),
+            sign_count: 0,
+            locked: None,
+            created_at: 100,
+            last_used: None,
+        };
+        db.put_passkey(&passkey).unwrap();
+        let raw: Vec<u8> = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT data FROM passkeys WHERE id = 'cred-1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(!raw.windows(18).any(|w| w == b"secret-spki-marker"));
+        assert_eq!(db.passkeys_for_profile("alice").unwrap().len(), 1);
+        assert!(db.passkeys_for_profile("bob").unwrap().is_empty());
+        assert!(!db.remove_passkey("bob", "cred-1").unwrap());
+        db.remove_profile("alice").unwrap();
+        assert!(db.passkey("cred-1").unwrap().is_none());
     }
 }

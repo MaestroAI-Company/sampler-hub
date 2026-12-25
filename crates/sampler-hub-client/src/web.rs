@@ -9,7 +9,10 @@ use tokio::sync::{Mutex, Notify};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
-use crate::{Forwarded, HubClient, HubError, HubSettings, PairedHub, ProfileLock, SyncRecord};
+use crate::{
+    Forwarded, HubClient, HubError, HubSettings, NewPasskey, PairedHub, PasskeyAssertion,
+    ProfileLock, SyncRecord,
+};
 
 const CHUNK_BYTES: usize = 16 * 1024;
 
@@ -284,6 +287,52 @@ impl WebHubClient {
     pub fn remove_profile(&self, hub: JsValue, id: String) -> Result<Promise, JsValue> {
         let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
         Ok(promise(async move { inner.remove_profile(hub, id).await }))
+    }
+
+    #[wasm_bindgen(js_name = passkeyPrepareAdd)]
+    pub fn passkey_prepare_add(&self, hub: JsValue) -> Result<JsValue, JsValue> {
+        let hub = from_js::<PairedHub>(hub)?;
+        to_js(&self.inner.passkey_prepare_add(hub).map_err(hub_error)?)
+    }
+
+    #[wasm_bindgen(js_name = passkeyAdd)]
+    pub fn passkey_add(&self, hub: JsValue, input: JsValue) -> Result<Promise, JsValue> {
+        let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
+        let input = from_js::<NewPasskey>(input)?;
+        Ok(promise(async move { inner.passkey_add(hub, input).await }))
+    }
+
+    pub fn passkeys(&self, hub: JsValue) -> Result<Promise, JsValue> {
+        let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
+        Ok(promise(async move { inner.passkeys(hub).await }))
+    }
+
+    #[wasm_bindgen(js_name = removePasskey)]
+    pub fn remove_passkey(&self, hub: JsValue, id: String) -> Result<Promise, JsValue> {
+        let (inner, hub) = (self.inner.clone(), from_js::<PairedHub>(hub)?);
+        Ok(promise(async move { inner.remove_passkey(hub, id).await }))
+    }
+
+    #[wasm_bindgen(js_name = passkeyPrepareLogin)]
+    pub fn passkey_prepare_login(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.passkey_prepare_login().map_err(hub_error)?)
+    }
+
+    #[wasm_bindgen(js_name = passkeySignIn)]
+    pub fn passkey_sign_in(
+        &self,
+        assertion: JsValue,
+        device_name: String,
+        kind: String,
+        relay_override: Option<String>,
+    ) -> Result<Promise, JsValue> {
+        let inner = self.inner.clone();
+        let assertion = from_js::<PasskeyAssertion>(assertion)?;
+        Ok(promise(async move {
+            inner
+                .passkey_sign_in(assertion, device_name, kind, None, relay_override)
+                .await
+        }))
     }
 
     #[wasm_bindgen(js_name = setProfileRole)]

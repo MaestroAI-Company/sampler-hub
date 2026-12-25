@@ -8,6 +8,7 @@ pub mod llama;
 pub mod logs;
 pub mod mcp;
 pub mod name;
+pub mod passkey;
 pub mod profiles;
 pub mod protocols;
 pub mod providers;

@@ -195,6 +195,8 @@ pub struct HubSettings {
     pub parallel: u32,
     //off stops update checks
     pub update_checks: bool,
+    //off disables webauthn passkey login
+    pub passkey_login: bool,
 }
 
 impl HubSettings {
@@ -228,6 +230,7 @@ impl Default for HubSettings {
             keep_alive: 300,
             parallel: 0,
             update_checks: true,
+            passkey_login: true,
         }
     }
 }
@@ -299,6 +302,25 @@ pub struct LockedKey {
     pub wrapped: String,
 }
 
+//webauthn passkey registered for a profile
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyInfo {
+    pub id: String,
+    pub label: String,
+    pub rp_id: String,
+    pub has_prf: bool,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<u64>,
+}
+
+//profile key wrapped by prf
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyLockedKey {
+    pub salt: String,
+    pub wrapped: String,
+}
+
 //paired devices pick, create or link a profile
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -347,6 +369,20 @@ pub enum ProfileRequest {
         public: String,
     },
     LinkFetch,
+    AddPasskey {
+        credential_id: String,
+        label: String,
+        alg: i32,
+        public_key: String,
+        rp_id: String,
+        origin: String,
+        #[serde(default)]
+        locked: Option<PasskeyLockedKey>,
+    },
+    Passkeys,
+    RemovePasskey {
+        id: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -391,6 +427,12 @@ pub enum ProfileResponse {
         profile: Option<ProfileInfo>,
         denied: bool,
     },
+    Passkey {
+        passkey: PasskeyInfo,
+    },
+    Passkeys {
+        passkeys: Vec<PasskeyInfo>,
+    },
     Error {
         message: String,
     },
@@ -407,6 +449,21 @@ pub enum LoginRequest {
     Login {
         profile: String,
         auth_key: String,
+        name: String,
+        kind: String,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    PasskeyChallenge,
+    PasskeySignIn {
+        credential_id: String,
+        authenticator_data: String,
+        client_data_json: String,
+        signature: String,
+        #[serde(default)]
+        timestamp: Option<u64>,
+        #[serde(default)]
+        nonce: Option<String>,
         name: String,
         kind: String,
         #[serde(default)]
@@ -430,9 +487,93 @@ pub enum LoginResponse {
         profile: ProfileInfo,
         locked: LockedKey,
     },
+    Challenge {
+        challenge: String,
+    },
+    ClockSkew {
+        challenge: String,
+    },
+    PasskeyUnlocked {
+        hub_name: String,
+        profile: ProfileInfo,
+        #[serde(default)]
+        passkey_locked: Option<PasskeyLockedKey>,
+        locked: LockedKey,
+        #[serde(default)]
+        relays: Vec<String>,
+    },
     Error {
         message: String,
     },
+}
+
+pub const PASSKEY_USER_HANDLE_VERSION: u8 = 1;
+const MAX_USER_HANDLE_BYTES: usize = 64;
+const MAX_USER_HANDLE_RELAY_BYTES: usize = MAX_USER_HANDLE_BYTES - 33;
+
+//fixed salt for webauthn prf evaluation
+pub fn passkey_prf_salt() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b"sampler-passkey-prf-1").into()
+}
+
+//binds assertion to device and time
+pub fn passkey_login_challenge(peer: &EndpointId, timestamp: u64, nonce: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"sampler-passkey-login-1");
+    hash.update(peer.as_bytes());
+    hash.update(timestamp.to_be_bytes());
+    hash.update(nonce);
+    hash.finalize().into()
+}
+
+//packs hub id and short relay
+pub fn encode_passkey_user_handle(hub: &EndpointId, relays: &[String]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MAX_USER_HANDLE_BYTES);
+    out.push(PASSKEY_USER_HANDLE_VERSION);
+    out.extend_from_slice(hub.as_bytes());
+    if let Some(first) = relays.first()
+        && let Ok(url) = Url::parse(first)
+        && url.scheme() == "https"
+        && let Some(host) = url.host_str()
+    {
+        let relay = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        if relay.len() <= MAX_USER_HANDLE_RELAY_BYTES {
+            out.extend_from_slice(relay.as_bytes());
+        }
+    }
+    out
+}
+
+pub fn decode_passkey_user_handle(bytes: &[u8]) -> Result<(EndpointId, Vec<String>)> {
+    if bytes.len() < 33 || bytes.len() > MAX_USER_HANDLE_BYTES {
+        bail!("invalid passkey user handle length");
+    }
+    if bytes[0] != PASSKEY_USER_HANDLE_VERSION {
+        bail!("unsupported passkey user handle version");
+    }
+    let key: [u8; 32] = bytes[1..33].try_into()?;
+    let hub = EndpointId::from_bytes(&key).context("invalid hub id in passkey")?;
+    let relays = if bytes.len() > 33 {
+        let host = std::str::from_utf8(&bytes[33..]).context("invalid relay host in passkey")?;
+        if host.is_empty()
+            || host.contains('/')
+            || host.contains(char::is_whitespace)
+            || host.contains('@')
+        {
+            bail!("invalid relay host in passkey");
+        }
+        let url = format!("https://{host}/");
+        RelayUrl::from_str(&url).context("invalid relay url in passkey")?;
+        vec![url]
+    } else {
+        Vec::new()
+    };
+    Ok((hub, relays))
 }
 
 //hub keeps only this hash
@@ -1061,6 +1202,35 @@ mod tests {
         assert!(!settings.models_nightly);
         assert!(!settings.models_huggingface);
         assert!(settings.update_checks);
+        assert!(settings.passkey_login);
+    }
+
+    #[test]
+    fn passkey_user_handle_round_trip() {
+        let hub = iroh::SecretKey::generate().public();
+        let encoded = encode_passkey_user_handle(&hub, &[]);
+        assert_eq!(encoded.len(), 33);
+        let (decoded_hub, relays) = decode_passkey_user_handle(&encoded).unwrap();
+        assert_eq!(decoded_hub, hub);
+        assert!(relays.is_empty());
+
+        let short_relay = vec!["https://relay.example.com/".to_string()];
+        let encoded = encode_passkey_user_handle(&hub, &short_relay);
+        assert!(encoded.len() <= 64);
+        let (decoded_hub, relays) = decode_passkey_user_handle(&encoded).unwrap();
+        assert_eq!(decoded_hub, hub);
+        assert_eq!(relays, short_relay);
+
+        let long_relay = vec!["https://very-long-relay-subdomain.example.com/".to_string()];
+        let encoded = encode_passkey_user_handle(&hub, &long_relay);
+        assert_eq!(encoded.len(), 33);
+        let (_, relays) = decode_passkey_user_handle(&encoded).unwrap();
+        assert!(relays.is_empty());
+
+        assert!(decode_passkey_user_handle(&[]).is_err());
+        let mut bad_ver = encoded.clone();
+        bad_ver[0] = 2;
+        assert!(decode_passkey_user_handle(&bad_ver).is_err());
     }
 
     #[tokio::test]

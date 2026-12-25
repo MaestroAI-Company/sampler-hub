@@ -4786,6 +4786,7 @@ name = "sampler-hub"
 version = "0.18.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chacha20poly1305",
  "clap",
  "directories",
@@ -4804,6 +4805,7 @@ dependencies = [
  "qrcode",
  "reqwest",
  "rfd",
+ "ring",
  "rusqlite",
  "rustls",
  "sampler-hub-proto",
@@ -4851,6 +4853,7 @@ dependencies = [
  "mdns-sd",
  "n0-future",
  "qrcode",
+ "ring",
  "sampler-hub",
  "sampler-hub-proto",
  "serde",
