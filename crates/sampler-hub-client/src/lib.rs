@@ -164,6 +164,8 @@ pub struct HubSettings {
     pub keep_alive: u32,
     pub parallel: u32,
     pub update_checks: bool,
+    #[serde(default)]
+    pub beta_channel: bool,
     #[serde(default = "default_true")]
     pub passkey_login: bool,
 }
@@ -1508,6 +1510,7 @@ impl HubClient {
             keep_alive: settings.keep_alive,
             parallel: settings.parallel,
             update_checks: settings.update_checks,
+            beta_channel: settings.beta_channel,
             passkey_login: settings.passkey_login,
         };
         self.admin(&hub, AdminRequest::SetSettings { settings })
@@ -2341,6 +2344,7 @@ impl From<ProtoSettings> for HubSettings {
             keep_alive: settings.keep_alive,
             parallel: settings.parallel,
             update_checks: settings.update_checks,
+            beta_channel: settings.beta_channel,
             passkey_login: settings.passkey_login,
         }
     }

@@ -153,6 +153,8 @@ jobs:
           fi
 
       - name: Build
+        env:
+          SAMPLER_HUB_RELEASE_TAG: ${{ github.ref_name }}
         run: cargo build --locked --release -p sampler-hub
 
       - name: Collect binary

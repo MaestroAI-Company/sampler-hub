@@ -171,7 +171,11 @@ async fn start_with(
     let db = Arc::new(Db::open(data_dir)?);
     let http = http_client()?;
     let (sender, latest) = tokio::sync::watch::channel(None);
-    let updates = tokio::spawn(update::watch_releases(http.clone(), sender));
+    let updates = tokio::spawn(update::watch_releases(
+        http.clone(),
+        sender,
+        settings.subscribe(),
+    ));
     let llama = shared_llama.unwrap_or_else(|| Llama::new(data_dir, http.clone()));
     if let Some(port) = llama_port {
         llama.attach(port);
@@ -336,6 +340,7 @@ async fn follow_features(
         llama.set_nightly(current.models_nightly);
         llama.set_huggingface(current.models_huggingface);
         update::set_automatic(current.update_checks);
+        update::set_beta(current.beta_channel);
         //models already on disk start serving, new options need a restart
         if last.is_none_or(|last| {
             last.models != current.models

@@ -340,6 +340,8 @@ pub struct HubSettings {
     pub parallel: u32,
     //off stops update checks
     pub update_checks: bool,
+    //follows prerelease builds too
+    pub beta_channel: bool,
     //off disables webauthn passkey login
     pub passkey_login: bool,
 }
@@ -375,6 +377,7 @@ impl Default for HubSettings {
             keep_alive: 300,
             parallel: 0,
             update_checks: true,
+            beta_channel: false,
             passkey_login: true,
         }
     }
@@ -1361,6 +1364,7 @@ mod tests {
         assert!(!settings.models_nightly);
         assert!(!settings.models_huggingface);
         assert!(settings.update_checks);
+        assert!(!settings.beta_channel);
         assert!(settings.passkey_login);
     }
 

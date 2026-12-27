@@ -56,7 +56,7 @@ After a production release that Opera needs, pin it from the Opera repository:
 node scripts/pin-hub-client.mjs v1.2.3
 ```
 
-The script only takes stable versions, a beta can't be pinned. Ship the hub before the Opera release that depends on it: a new protocol, like `sampler/login/1`, needs a hub that serves it, and older hubs answer it as outdated.
+Opera betas can pin a Sampler-Hub beta (`node scripts/pin-hub-client.mjs v1.2.3-beta.1`), though pinning a beta logs a warning. Before shipping a stable Opera release, release Sampler-Hub as stable and re-pin it. Ship the hub before the Opera release that depends on it: a new protocol, like `sampler/login/1`, needs a hub that serves it, and older hubs answer it as outdated.
 
 
 ## After a release: old branches
