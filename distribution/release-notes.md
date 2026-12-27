@@ -1,3 +1,8 @@
+## Beta update channel
+
+- **Beta channel setting (`beta_channel`)**: standalone hubs can now opt into prerelease updates (`vX.Y.Z-beta.N`) from Opera's Sampler preferences, with immediate re-checking when toggled.
+- **Prerelease version ordering & tagging**: release builds embed their tag version (`0.20.0-beta.2`) and compare `-beta.N` versions numerically against GitHub releases.
+
 ## Third-party developer protocol (`sampler/pair/2`)
 
 - **Scoped pairing (`sampler/pair/2`)**: third-party apps can request only the scopes they need (`providers`, `mcp_use`, `app`, `sync`, `secrets`, `mcp`). Approving via Opera (`AdminRequest::PairApprove`) or `sampler-hub pair` automatically binds the client to the approving profile, and `admin` is blocked for `kind = "client"`.
@@ -9,6 +14,6 @@
 
 ## Docker & self-hosting
 
-- Added a multi-arch `Dockerfile`, Compose stack (CPU, NVIDIA, AMD, Vulkan), Caddy and iroh-relay configs, and GHCR publishing (`ghcr.io/maestroai-company/sampler-hub:0.20.0-beta.1`).
+- Added a multi-arch `Dockerfile`, Compose stack (CPU, NVIDIA, AMD, Vulkan), Caddy and iroh-relay configs, and GHCR publishing (`ghcr.io/maestroai-company/sampler-hub:0.20.0-beta.2`).
 
-Update Opera once `v0.20.0` reaches stable to enable native `AuthorizeDevice`, `pair/2` scope approval, and app icons across desktop and mobile.
+Opera `1.2.0` beta builds can pin `v0.20.0-beta.2` directly; re-pin to `v0.20.0` once it reaches stable.
